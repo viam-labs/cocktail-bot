@@ -383,9 +383,6 @@ func (b *bartender) moveArmToPoseOnSwitch(ctx context.Context, sw toggleswitch.S
 	return b.moveToResolvedPose(ctx, pd, label, constraints, nil)
 }
 
-// seqMove is one pose in a planPoseSequence call: a resolved pose with its
-// constraints and execution options, ready to be composed into a PlanRequest
-// against a shared frame system.
 type seqMove struct {
 	label       string
 	pd          *poseData
@@ -393,9 +390,9 @@ type seqMove struct {
 	opts        *arm.MoveOptions
 }
 
-// poseSwitchMove describes a plain pose-space move for planPoseSequence. Mirrors
-// moveArmToPoseOnSwitch but defers planning and execution so several moves can
-// be planned together with backtracking.
+// poseSwitchMove is moveArmToPoseOnSwitch's build-only half: it fetches the pose
+// and builds constraints, but defers planning so several moves can be chunked
+// into one planPoseSequence call.
 func (b *bartender) poseSwitchMove(ctx context.Context, sw toggleswitch.Switch, poseName string, allowed []AllowedCollision, opts *arm.MoveOptions) (seqMove, error) {
 	pd, err := fetchPose(ctx, sw, poseName)
 	if err != nil {
@@ -412,9 +409,9 @@ func (b *bartender) poseSwitchMove(ctx context.Context, sw toggleswitch.Switch, 
 	}, nil
 }
 
-// linearSwitchMove describes a straight-line pose-space move for planPoseSequence.
-// Mirrors linearMoveToPose; same caveat about using linearCarryToPose when a
-// bottle is in hand (this helper doesn't add the no-spill orientation constraint).
+// linearSwitchMove is linearMoveToPose's build-only half. For moves WITH a
+// bottle in hand, use a carry-flavored seqMove instead — this one skips the
+// no-spill orientation constraint.
 func (b *bartender) linearSwitchMove(ctx context.Context, sw toggleswitch.Switch, poseName string, allowed []AllowedCollision, opts *arm.MoveOptions) (seqMove, error) {
 	pd, err := fetchPose(ctx, sw, poseName)
 	if err != nil {
@@ -438,15 +435,9 @@ func (b *bartender) linearSwitchMove(ctx context.Context, sw toggleswitch.Switch
 	}, nil
 }
 
-// planPoseSequence plans N moves together with armplanning.PlanMotionSequence
-// and a backtrack branch factor of 5. When a later move can't plan from the IK
-// branch an earlier move chose, the planner backs up and tries a different end
-// state there — so hover/grab pairs find a consistent sequence without the
-// caller having to pre-pin the arm into a specific configuration. Mirrors
-// beanjamin/coffee/chunk.go's chunk-planning flow.
-//
-// Returns the N plans in order. Caller executes them via executePlan,
-// interleaving any gripper or scene-changing actions between trajectories.
+// planPoseSequence plans N moves together with PlanMotionSequence's
+// backtracking, so a bad IK branch in an early move gets revisited when a
+// later move can't plan from it. Mirrors beanjamin/coffee/chunk.go.
 func (b *bartender) planPoseSequence(ctx context.Context, seqLabel string, moves []seqMove) ([]motionplan.Plan, error) {
 	fs, fsInputs, err := b.currentInputs(ctx)
 	if err != nil {
@@ -482,9 +473,9 @@ func (b *bartender) planPoseSequence(ctx context.Context, seqLabel string, moves
 	return plans, nil
 }
 
-// buildPoseRequest builds a cartesian PlanRequest for pd under constraints,
-// against the given frame system. Adds the per-pose allowed-collisions and the
-// arm/gripper-vs-held allowances, matching moveToResolvedPose.
+// buildPoseRequest is moveToResolvedPose's request-build half, factored out for
+// planPoseSequence. Keep in sync with moveToResolvedPose's collision-allowance
+// handling — the two share the goal/constraints shape.
 func (b *bartender) buildPoseRequest(fs *referenceframe.FrameSystem, fsInputs referenceframe.FrameSystemInputs, pd *poseData, constraints *motionplan.Constraints) (*armplanning.PlanRequest, error) {
 	if poseAllowed := b.poseAllowedCollisions(pd); len(poseAllowed) > 0 {
 		constraints = b.withAllowedCollisions(constraints, poseAllowed)
@@ -513,7 +504,6 @@ func (b *bartender) buildPoseRequest(fs *referenceframe.FrameSystem, fsInputs re
 	}, nil
 }
 
-// executePlan runs one plan's trajectory on the arm.
 func (b *bartender) executePlan(ctx context.Context, plan motionplan.Plan, opts *arm.MoveOptions, label string) error {
 	positions, err := plan.Trajectory().GetFrameInputs(b.cfg.ArmName)
 	if err != nil {

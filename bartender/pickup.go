@@ -104,10 +104,8 @@ func (b *bartender) bottleSpotAllowed(name string, extra []AllowedCollision) []A
 func (b *bartender) pickupBottleAt(ctx context.Context, bottleSw toggleswitch.Switch, extra []AllowedCollision) error {
 	name := bottleSw.Name().ShortName()
 	allowed := b.bottleSpotAllowed(name, extra)
-	// Plan hover+grab as one sequence so PlanMotionSequence can backtrack across
-	// their IK solutions — the elbow branch picked for hover has to be one from
-	// which the straight-line descent into grab still plans. Replaces the hand-
-	// authored sidePrestage waypoint that used to pin the arm into that branch.
+	// Sequence hover+grab so the planner backtracks: hover's IK branch has to
+	// be one from which linear-grab still descends.
 	hover, err := b.poseSwitchMove(ctx, bottleSw, poseHover, allowed, nil)
 	if err != nil {
 		return fmt.Errorf("fetch hover %s: %w", name, err)
@@ -167,9 +165,8 @@ func (b *bartender) grabShakerAtHome(ctx context.Context, sw toggleswitch.Switch
 func (b *bartender) grabShakerAtHomeUsing(ctx context.Context, sw toggleswitch.Switch, grip shakerGrip, held *HeldObjectGeometry) error {
 	shakerAllow := b.pickupAllowedCollisions("shaker")
 
-	// Sequence-plan the three empty-handed moves so the planner can backtrack
-	// across IK solutions — hover's chosen branch must leave both linear-descend
-	// moves reachable. Replaces the hand-authored MixPrestagePose waypoint.
+	// Sequence hover+approach+lift so hover's IK branch has to leave both
+	// linear-descend moves reachable.
 	hover, err := b.poseSwitchMove(ctx, sw, grip.hover, nil, nil)
 	if err != nil {
 		return fmt.Errorf("fetch shaker hover: %w", err)
