@@ -139,6 +139,34 @@ func TestFetchPoseCircleParams(t *testing.T) {
 	}
 }
 
+func TestCurrentInputsSeedsArm2WhenConfigured(t *testing.T) {
+	model1, err := kinematics.ModelFromName("ur5e", "arm-1")
+	test.That(t, err, test.ShouldBeNil)
+	model2, err := kinematics.ModelFromName("ur5e", "arm-2")
+	test.That(t, err, test.ShouldBeNil)
+	fsSvc := inject.NewFrameSystemService("fs")
+	fsSvc.FrameSystemConfigFunc = func(context.Context) (*framesystem.Config, error) {
+		lif1 := referenceframe.NewLinkInFrame(referenceframe.World, spatialmath.NewZeroPose(), "arm-1", nil)
+		lif2 := referenceframe.NewLinkInFrame(referenceframe.World, spatialmath.NewPoseFromPoint(r3.Vector{X: 1000}), "arm-2", nil)
+		return &framesystem.Config{Parts: []*referenceframe.FrameSystemPart{
+			{FrameConfig: lif1, ModelFrame: model1},
+			{FrameConfig: lif2, ModelFrame: model2},
+		}}, nil
+	}
+	a1 := inject.NewArm("arm-1")
+	a1Degs := []float64{10, -80, 90, -90, -90, 0}
+	a1.CurrentInputsFunc = func(context.Context) ([]referenceframe.Input, error) { return degsToInputs(a1Degs), nil }
+	a2 := inject.NewArm("arm-2")
+	a2Degs := []float64{-45, -45, 45, 0, 45, 90}
+	a2.CurrentInputsFunc = func(context.Context) ([]referenceframe.Input, error) { return degsToInputs(a2Degs), nil }
+	b := &bartender{cfg: &Config{ArmName: "arm-1", Arm2Name: "arm-2"}, fsSvc: fsSvc, arm: a1, arm2: a2, logger: logging.NewTestLogger(t)}
+
+	_, inputs, err := b.currentInputs(context.Background())
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, inputs["arm-1"], test.ShouldResemble, degsToInputs(a1Degs))
+	test.That(t, inputs["arm-2"], test.ShouldResemble, degsToInputs(a2Degs))
+}
+
 // jointPoseBartender has a UR5e at startDegs and a switch whose only pose is a joint-space pose at poseDegs.
 func jointPoseBartender(t *testing.T, startDegs, poseDegs []float64) (*bartender, *inject.Switch, *[][]referenceframe.Input) {
 	t.Helper()

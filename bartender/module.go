@@ -38,6 +38,7 @@ type bartender struct {
 	logger        logging.Logger
 	cfg           *Config
 	arm           arm.Arm
+	arm2          arm.Arm
 	gripper       gripper.Gripper
 	fsSvc         framesystem.Service
 	poseSwitches  []toggleswitch.Switch
@@ -129,6 +130,14 @@ func newBartender(ctx context.Context, deps resource.Dependencies, conf resource
 		return nil, fmt.Errorf("arm %q: %w", cfg.ArmName, err)
 	}
 
+	var arm2Comp arm.Arm
+	if cfg.Arm2Name != "" {
+		arm2Comp, err = arm.FromProvider(deps, cfg.Arm2Name)
+		if err != nil {
+			return nil, fmt.Errorf("arm2 %q: %w", cfg.Arm2Name, err)
+		}
+	}
+
 	gripperComp, err := gripper.FromProvider(deps, cfg.GripperName)
 	if err != nil {
 		return nil, fmt.Errorf("gripper %q: %w", cfg.GripperName, err)
@@ -153,6 +162,7 @@ func newBartender(ctx context.Context, deps resource.Dependencies, conf resource
 		logger:       logger,
 		cfg:          cfg,
 		arm:          armComp,
+		arm2:         arm2Comp,
 		gripper:      gripperComp,
 		fsSvc:        fsSvc,
 		poseSwitches: poseSwitches,

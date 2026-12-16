@@ -14,7 +14,11 @@ import (
 )
 
 type Config struct {
-	ArmName               string              `json:"arm_name"`
+	ArmName string `json:"arm_name"`
+	// Optional second arm. When set, it is treated as a stationary obstacle in the frame system —
+	// its real joint positions are seeded into planning, but no motion is ever issued to it.
+	// Reserved for the upcoming linked two-arm moves.
+	Arm2Name              string              `json:"arm2_name,omitempty"`
 	GripperName           string              `json:"gripper_name"`
 	PoseSwitcherNames     []string            `json:"pose_switcher_names"`
 	HeldBottleGeometry    *HeldObjectGeometry `json:"held_bottle_geometry,omitempty"`
@@ -243,6 +247,9 @@ func (c *Config) Validate(path string) ([]string, []string, error) {
 		framesystem.PublicServiceName.String(),
 		arm.Named(c.ArmName).String(),
 		gripper.Named(c.GripperName).String(),
+	}
+	if c.Arm2Name != "" {
+		deps = append(deps, arm.Named(c.Arm2Name).String())
 	}
 	for _, name := range c.PoseSwitcherNames {
 		if name == "" {
