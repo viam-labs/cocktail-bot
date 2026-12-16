@@ -245,6 +245,13 @@ func (b *bartender) inputsWithFridgeDoorAt(ctx context.Context, doorDegs float64
 	}
 	fsInputs := referenceframe.NewZeroInputs(fs)
 	fsInputs[b.cfg.ArmName] = armInputs
+	if b.arm2 != nil {
+		arm2Inputs, err := b.arm2.CurrentInputs(ctx)
+		if err != nil {
+			return nil, nil, fmt.Errorf("get arm2 inputs: %w", err)
+		}
+		fsInputs[b.cfg.Arm2Name] = arm2Inputs
+	}
 	return fs, fsInputs, nil
 }
 
