@@ -44,8 +44,7 @@ type poseData struct {
 	circlePointsPerRev              int
 	blockedBy                       string
 	jointPositionsDegs              []float64
-	// nearestTurn lets each joint of a joint-space pose reach its goal by whichever full turn is
-	// closest. Prestages leave it off: their exact angles leave the wrist room for what follows.
+	// nearestTurn lets each joint of a joint-space pose reach its goal by whichever full turn is closest.
 	nearestTurn bool
 }
 
@@ -384,18 +383,146 @@ func (b *bartender) moveArmToPoseOnSwitch(ctx context.Context, sw toggleswitch.S
 	return b.moveToResolvedPose(ctx, pd, label, constraints, nil)
 }
 
-// moveArmToJointGoalOnSwitch plans to a joint-position goal and executes.
-// Obstacles enforced, cbirrt enabled, no linear or no-spill constraint applied
-// — intended for empty-handed resets, not carries.
-func (b *bartender) moveArmToJointGoalOnSwitch(ctx context.Context, sw toggleswitch.Switch, poseName string) (time.Duration, error) {
+// seqMove is one pose in a planPoseSequence call: a resolved pose with its
+// constraints and execution options, ready to be composed into a PlanRequest
+// against a shared frame system.
+type seqMove struct {
+	label       string
+	pd          *poseData
+	constraints *motionplan.Constraints
+	opts        *arm.MoveOptions
+}
+
+// poseSwitchMove describes a plain pose-space move for planPoseSequence. Mirrors
+// moveArmToPoseOnSwitch but defers planning and execution so several moves can
+// be planned together with backtracking.
+func (b *bartender) poseSwitchMove(ctx context.Context, sw toggleswitch.Switch, poseName string, allowed []AllowedCollision, opts *arm.MoveOptions) (seqMove, error) {
 	pd, err := fetchPose(ctx, sw, poseName)
 	if err != nil {
-		return 0, err
+		return seqMove{}, err
 	}
-	if len(pd.jointPositionsDegs) == 0 {
-		return 0, fmt.Errorf("pose %q on %q is not a joint-space pose (joint_positions_degs is empty)", poseName, sw.Name().ShortName())
+	if opts == nil {
+		opts = moveOptionsFromCfg(pd.velDegsPerSec, pd.accDegsPerSec2)
 	}
-	return b.moveToJoints(ctx, pd, sw.Name().ShortName()+":"+poseName+":joint-goal", nil, nil)
+	return seqMove{
+		label:       sw.Name().ShortName() + ":" + poseName,
+		pd:          pd,
+		constraints: b.withAllowedCollisions(nil, allowed),
+		opts:        opts,
+	}, nil
+}
+
+// linearSwitchMove describes a straight-line pose-space move for planPoseSequence.
+// Mirrors linearMoveToPose; same caveat about using linearCarryToPose when a
+// bottle is in hand (this helper doesn't add the no-spill orientation constraint).
+func (b *bartender) linearSwitchMove(ctx context.Context, sw toggleswitch.Switch, poseName string, allowed []AllowedCollision, opts *arm.MoveOptions) (seqMove, error) {
+	pd, err := fetchPose(ctx, sw, poseName)
+	if err != nil {
+		return seqMove{}, err
+	}
+	if opts == nil {
+		opts = moveOptionsFromCfg(pd.velDegsPerSec, pd.accDegsPerSec2)
+	}
+	constraints := &motionplan.Constraints{
+		LinearConstraint: []motionplan.LinearConstraint{{
+			LineToleranceMm:          pd.linearLineToleranceMm(),
+			OrientationToleranceDegs: pd.linearOrientationToleranceDegs(),
+		}},
+	}
+	constraints = b.withAllowedCollisions(constraints, allowed)
+	return seqMove{
+		label:       sw.Name().ShortName() + ":" + poseName + ":linear",
+		pd:          pd,
+		constraints: constraints,
+		opts:        opts,
+	}, nil
+}
+
+// planPoseSequence plans N moves together with armplanning.PlanMotionSequence
+// and a backtrack branch factor of 5. When a later move can't plan from the IK
+// branch an earlier move chose, the planner backs up and tries a different end
+// state there — so hover/grab pairs find a consistent sequence without the
+// caller having to pre-pin the arm into a specific configuration. Mirrors
+// beanjamin/coffee/chunk.go's chunk-planning flow.
+//
+// Returns the N plans in order. Caller executes them via executePlan,
+// interleaving any gripper or scene-changing actions between trajectories.
+func (b *bartender) planPoseSequence(ctx context.Context, seqLabel string, moves []seqMove) ([]motionplan.Plan, error) {
+	fs, fsInputs, err := b.currentInputs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	reqs := make([]*armplanning.PlanRequest, len(moves))
+	for i, mv := range moves {
+		req, err := b.buildPoseRequest(fs, fsInputs, mv.pd, mv.constraints)
+		if err != nil {
+			return nil, fmt.Errorf("build %s: %w", mv.label, err)
+		}
+		reqs[i] = req
+	}
+	start := time.Now()
+	plans, metas, err := armplanning.PlanMotionSequence(ctx, b.logger, reqs, &armplanning.SequenceOptions{BacktrackBranchFactor: 5})
+	for i, mv := range moves {
+		var p motionplan.Plan
+		if i < len(plans) {
+			p = plans[i]
+		}
+		b.savePlan(ctx, reqs[i], p, mv.label)
+	}
+	if err != nil {
+		totalBt := 0
+		for _, meta := range metas {
+			if meta != nil {
+				totalBt += meta.BacktrackCounter
+			}
+		}
+		return nil, fmt.Errorf("plan sequence %s (%d backtracks): %w", seqLabel, totalBt, err)
+	}
+	b.logger.Infof("planned sequence %s (%d moves) in %s", seqLabel, len(moves), time.Since(start).Round(time.Millisecond))
+	return plans, nil
+}
+
+// buildPoseRequest builds a cartesian PlanRequest for pd under constraints,
+// against the given frame system. Adds the per-pose allowed-collisions and the
+// arm/gripper-vs-held allowances, matching moveToResolvedPose.
+func (b *bartender) buildPoseRequest(fs *referenceframe.FrameSystem, fsInputs referenceframe.FrameSystemInputs, pd *poseData, constraints *motionplan.Constraints) (*armplanning.PlanRequest, error) {
+	if poseAllowed := b.poseAllowedCollisions(pd); len(poseAllowed) > 0 {
+		constraints = b.withAllowedCollisions(constraints, poseAllowed)
+	}
+	if heldAllowed := b.armAndGripperVsHeldAllowed(); len(heldAllowed) > 0 {
+		constraints = b.withAllowedCollisions(constraints, heldAllowed)
+	}
+	goalPIF := referenceframe.NewPoseInFrame(pd.refFrame, pd.pose)
+	worldTF, err := fs.Transform(fsInputs.ToLinearInputs(), goalPIF, referenceframe.World)
+	if err != nil {
+		return nil, fmt.Errorf("transform goal to world: %w", err)
+	}
+	componentName := pd.componentName
+	if componentName == "" {
+		componentName = b.cfg.ArmName
+	}
+	goal := armplanning.NewPlanState(
+		referenceframe.FrameSystemPoses{componentName: worldTF.(*referenceframe.PoseInFrame)},
+		nil,
+	)
+	return &armplanning.PlanRequest{
+		FrameSystem: fs,
+		StartState:  armplanning.NewPlanState(nil, fsInputs),
+		Goals:       []*armplanning.PlanState{goal},
+		Constraints: constraints,
+	}, nil
+}
+
+// executePlan runs one plan's trajectory on the arm.
+func (b *bartender) executePlan(ctx context.Context, plan motionplan.Plan, opts *arm.MoveOptions, label string) error {
+	positions, err := plan.Trajectory().GetFrameInputs(b.cfg.ArmName)
+	if err != nil {
+		return fmt.Errorf("extract trajectory %s: %w", label, err)
+	}
+	if err := b.arm.MoveThroughJointPositions(ctx, positions, opts, nil); err != nil {
+		return fmt.Errorf("execute %s: %w", label, err)
+	}
+	return nil
 }
 
 // moveToJoints plans to pd's joint positions and executes, so the arm ends in exactly that

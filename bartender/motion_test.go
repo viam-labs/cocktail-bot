@@ -348,7 +348,7 @@ func TestJointPoseGoal(t *testing.T) {
 				return resp, err
 			}
 
-			_, err := b.moveArmToJointGoalOnSwitch(context.Background(), sw, "prestage")
+			_, err := b.moveArmToPoseOnSwitch(context.Background(), sw, "prestage")
 			test.That(t, err, test.ShouldBeNil)
 			test.That(t, *executed, test.ShouldNotBeEmpty)
 			last := (*executed)[len(*executed)-1]
