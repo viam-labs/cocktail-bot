@@ -102,25 +102,14 @@ func recordingPoseSwitch(name string, asked map[string][]any) *inject.Switch {
 }
 
 func TestCleanShakerStartsWithCleanerGrab(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		prestage string
-		want     string
-	}{
-		{"no prestage", "", poseCleanerGrabHover},
-		{"prestage", "cleaner-prestage", "cleaner-prestage"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			asked := map[string][]any{}
-			b := stationTestBartender(t, "glass-center")
-			b.cfg.ShakerCleaning = &ShakerCleaning{Station: "shaker-cleaner", PrestagePose: tc.prestage}
-			b.poseSwitches = []toggleswitch.Switch{recordingPoseSwitch("shaker-cleaner", asked)}
+	asked := map[string][]any{}
+	b := stationTestBartender(t, "glass-center")
+	b.cfg.ShakerCleaning = &ShakerCleaning{Station: "shaker-cleaner"}
+	b.poseSwitches = []toggleswitch.Switch{recordingPoseSwitch("shaker-cleaner", asked)}
 
-			err := b.cleanShaker(context.Background(), cleanShakerRequest{station: "shaker-cleaner"})
-			test.That(t, err, test.ShouldNotBeNil)
-			test.That(t, asked["shaker-cleaner"], test.ShouldResemble, []any{tc.want})
-		})
-	}
+	err := b.cleanShaker(context.Background(), cleanShakerRequest{station: "shaker-cleaner"})
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, asked["shaker-cleaner"], test.ShouldResemble, []any{poseCleanerGrabHover})
 }
 
 func TestPutShakerAway(t *testing.T) {
@@ -143,7 +132,7 @@ func TestPutShakerAway(t *testing.T) {
 				recordingPoseSwitch("shaker-cleaner", asked),
 			}
 
-			err := b.putShakerAway(context.Background(), &RecipeDefaults{ServeStation: "serving-glass-center"}, false)
+			err := b.putShakerAway(context.Background(), &RecipeDefaults{ServeStation: "serving-glass-center"})
 			test.That(t, err, test.ShouldNotBeNil)
 			test.That(t, err.Error(), test.ShouldContainSubstring, tc.wantErr)
 			test.That(t, asked["serving-glass-center"], test.ShouldResemble, tc.wantServe)

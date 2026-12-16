@@ -101,16 +101,12 @@ func (b *bartender) rinse(ctx context.Context, req cleanShakerRequest) error {
 }
 
 func (b *bartender) cleanerGrip() shakerGrip {
-	grip := shakerGrip{
+	return shakerGrip{
 		hover:      poseCleanerGrabHover,
 		approach:   poseCleanerGrabApproach,
 		lift:       poseCleanerGrabLift,
 		carryHover: poseCleanerGrabCarryHover,
 	}
-	if sc := b.cfg.ShakerCleaning; sc != nil {
-		grip.prestage = sc.PrestagePose
-	}
-	return grip
 }
 
 func (b *bartender) cleanerHeldShakerGeometry() *HeldObjectGeometry {

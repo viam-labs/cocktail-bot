@@ -163,7 +163,7 @@ func (b *bartender) makeCocktail(ctx context.Context, plan drinkPlan) error {
 				return err
 			}
 		}
-		if err := b.putShakerAway(ctx, d, strained); err != nil {
+		if err := b.putShakerAway(ctx, d); err != nil {
 			return err
 		}
 	}
@@ -192,10 +192,9 @@ func (b *bartender) unstrain(ctx context.Context, d *RecipeDefaults) error {
 
 // putShakerAway carries the served shaker straight to the cleaner when shaker
 // cleaning is on, since serving grips it low enough to flip, then returns it home.
-// fromGarbage goes through the cleaner prestage first, since the cleaner may not
-// be reachable straight from where the ice was dumped. The shaker-home poses live
-// on the default serve station, not on a glass's own serve switch.
-func (b *bartender) putShakerAway(ctx context.Context, d *RecipeDefaults, fromGarbage bool) error {
+// The shaker-home poses live on the default serve station, not on a glass's own
+// serve switch.
+func (b *bartender) putShakerAway(ctx context.Context, d *RecipeDefaults) error {
 	homeSw, err := b.findSwitch(d.ServeStation)
 	if err != nil {
 		return fmt.Errorf("serve station switch %q: %w", d.ServeStation, err)
@@ -206,11 +205,6 @@ func (b *bartender) putShakerAway(ctx context.Context, d *RecipeDefaults, fromGa
 			return fmt.Errorf("clean shaker: %w", err)
 		}
 		b.setPhase("Cleaning shaker")
-		if fromGarbage && sc.PrestagePose != "" {
-			if _, err := b.carryHeld(ctx, cleanerSw, sc.PrestagePose); err != nil {
-				return fmt.Errorf("clean shaker: prestage after dumping the ice: %w", err)
-			}
-		}
 		if err := b.cleanHeldShaker(ctx, cleanerSw, cleanShakerRequest{
 			powerOnDelayMs: sc.PowerOnDelayMs,
 			dwellMs:        sc.DwellMs,

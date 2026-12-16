@@ -3,11 +3,9 @@ package bartender
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	toggleswitch "go.viam.com/rdk/components/switch"
-	"go.viam.com/rdk/motionplan"
 )
 
 const (
@@ -105,17 +103,28 @@ func (b *bartender) bottleSpotAllowed(name string, extra []AllowedCollision) []A
 
 func (b *bartender) pickupBottleAt(ctx context.Context, bottleSw toggleswitch.Switch, extra []AllowedCollision) error {
 	name := bottleSw.Name().ShortName()
-	if err := b.sidePrestage(ctx, name); err != nil {
+	allowed := b.bottleSpotAllowed(name, extra)
+	// Sequence hover+grab so the planner backtracks: hover's IK branch has to
+	// be one from which linear-grab still descends.
+	hover, err := b.poseSwitchMove(ctx, bottleSw, poseHover, allowed, nil)
+	if err != nil {
+		return fmt.Errorf("fetch hover %s: %w", name, err)
+	}
+	grab, err := b.linearSwitchMove(ctx, bottleSw, poseGrab, allowed, nil)
+	if err != nil {
+		return fmt.Errorf("fetch grab %s: %w", name, err)
+	}
+	plans, err := b.planPoseSequence(ctx, "pickup:"+name, []seqMove{hover, grab})
+	if err != nil {
 		return err
 	}
-	allowed := b.bottleSpotAllowed(name, extra)
-	if _, err := b.moveArmToPoseOnSwitch(ctx, bottleSw, poseHover, allowed...); err != nil {
+	if err := b.executePlan(ctx, plans[0], hover.opts, hover.label); err != nil {
 		return fmt.Errorf("hover %s: %w", name, err)
 	}
 	if err := b.gripperOpen(ctx); err != nil {
 		return fmt.Errorf("open gripper: %w", err)
 	}
-	if _, err := b.linearMoveToPose(ctx, bottleSw, poseGrab, allowed...); err != nil {
+	if err := b.executePlan(ctx, plans[1], grab.opts, grab.label); err != nil {
 		return fmt.Errorf("linear-grab %s: %w", name, err)
 	}
 	if _, err := b.gripper.Grab(ctx, nil); err != nil {
@@ -133,86 +142,13 @@ func (b *bartender) pickupBottleAt(ctx context.Context, bottleSw toggleswitch.Sw
 	return nil
 }
 
-// sidePrestage snaps the arm to the joint configuration for the zone the given
-// slot is on, so hover/grab/lift plan from a known-good config instead of
-// whichever IK branch the prior move's end pose happened to land in. Any slot
-// letter not covered by a configured zone, or a zone with an empty joint
-// array, is a no-op for that slot.
-//
-// TODO(bandaid): drop this once Dan G's motion planning improvements land.
-// The planner should pick the correct IK branch itself without the caller
-// pre-pinning the configuration.
-func (b *bartender) sidePrestage(ctx context.Context, slotName string) error {
-	if b.cfg.BottlePrestageDisabled {
-		return nil
-	}
-	joints := b.sidePrestageJoints(slotName)
-	if len(joints) == 0 {
-		return nil
-	}
-	pd := &poseData{jointPositionsDegs: joints, nearestTurn: true}
-	label := "side-prestage:" + slotName
-	var constraints *motionplan.Constraints
-	if b.heldGeomFrame != nil {
-		constraints = &motionplan.Constraints{
-			OrientationConstraint: []motionplan.OrientationConstraint{
-				{OrientationToleranceDegs: pd.noSpillToleranceDegs(), IgnoreTheta: true},
-			},
-		}
-	}
-	if _, err := b.moveToJoints(ctx, pd, label, constraints, nil); err != nil {
-		return fmt.Errorf("%s: %w", label, err)
-	}
-	return nil
-}
-
-func (b *bartender) sidePrestageJoints(slotName string) []float64 {
-	if !strings.HasPrefix(slotName, "slot-") || len(slotName) < len("slot-x") {
-		return nil
-	}
-	letter := slotName[len("slot-")]
-	left := defaultOr(b.cfg.BottlePrestageLeftLetters, "abcd")
-	middle := defaultOr(b.cfg.BottlePrestageMiddleLetters, "ef")
-	right := defaultOr(b.cfg.BottlePrestageRightLetters, "ghij")
-	top := strings.Contains(slotName, "-top-")
-	switch {
-	case strings.IndexByte(left, letter) >= 0:
-		return pickShelf(top, b.cfg.BottlePrestageLeftTopJoints, b.cfg.BottlePrestageLeftJoints)
-	case strings.IndexByte(middle, letter) >= 0:
-		return pickShelf(top, b.cfg.BottlePrestageMiddleTopJoints, b.cfg.BottlePrestageMiddleJoints)
-	case strings.IndexByte(right, letter) >= 0:
-		return pickShelf(top, b.cfg.BottlePrestageRightTopJoints, b.cfg.BottlePrestageRightJoints)
-	}
-	return nil
-}
-
-// Top-shelf slots prefer the top joints, but fall back to the bottom joints
-// when top isn't configured. Reaching a top slot from a bottom prestage still
-// plans most of the time; it just works less often than from a shelf-matched
-// one, so an operator can roll out top-shelf prestages per zone as needed.
-func pickShelf(top bool, topJoints, bottomJoints []float64) []float64 {
-	if top && len(topJoints) > 0 {
-		return topJoints
-	}
-	return bottomJoints
-}
-
-func defaultOr(s, fallback string) string {
-	if s == "" {
-		return fallback
-	}
-	return s
-}
-
-// shakerGrip names the poses one way of gripping the shaker at shaker-home
-// uses. prestage is an optional joint-space pose passed through before the grab.
+// shakerGrip names the poses one way of gripping the shaker at shaker-home uses.
 type shakerGrip struct {
-	prestage, hover, approach, lift, carryHover string
+	hover, approach, lift, carryHover string
 }
 
 func (b *bartender) shakerHomeGrip() shakerGrip {
 	return shakerGrip{
-		prestage:   b.cfg.MixPrestagePose,
 		hover:      poseShakerHomeHover,
 		approach:   poseShakerHomeApproach,
 		lift:       poseShakerHomeLift,
@@ -229,21 +165,34 @@ func (b *bartender) grabShakerAtHome(ctx context.Context, sw toggleswitch.Switch
 func (b *bartender) grabShakerAtHomeUsing(ctx context.Context, sw toggleswitch.Switch, grip shakerGrip, held *HeldObjectGeometry) error {
 	shakerAllow := b.pickupAllowedCollisions("shaker")
 
-	if grip.prestage != "" {
-		if _, err := b.moveArmToJointGoalOnSwitch(ctx, sw, grip.prestage); err != nil {
-			return fmt.Errorf("prestage before shaker pickup: %w", err)
-		}
+	// Sequence hover+approach+lift so hover's IK branch has to leave both
+	// linear-descend moves reachable.
+	hover, err := b.poseSwitchMove(ctx, sw, grip.hover, nil, nil)
+	if err != nil {
+		return fmt.Errorf("fetch shaker hover: %w", err)
 	}
-	if _, err := b.moveArmToPoseOnSwitch(ctx, sw, grip.hover); err != nil {
+	approach, err := b.linearSwitchMove(ctx, sw, grip.approach, shakerAllow, nil)
+	if err != nil {
+		return fmt.Errorf("fetch shaker approach: %w", err)
+	}
+	lift, err := b.linearSwitchMove(ctx, sw, grip.lift, shakerAllow, nil)
+	if err != nil {
+		return fmt.Errorf("fetch shaker lift: %w", err)
+	}
+	plans, err := b.planPoseSequence(ctx, "shaker-pickup:"+sw.Name().ShortName(), []seqMove{hover, approach, lift})
+	if err != nil {
+		return err
+	}
+	if err := b.executePlan(ctx, plans[0], hover.opts, hover.label); err != nil {
 		return fmt.Errorf("shaker-hover: %w", err)
 	}
 	if err := b.gripperOpen(ctx); err != nil {
 		return fmt.Errorf("open gripper before shaker grab: %w", err)
 	}
-	if _, err := b.linearMoveToPose(ctx, sw, grip.approach, shakerAllow...); err != nil {
+	if err := b.executePlan(ctx, plans[1], approach.opts, approach.label); err != nil {
 		return fmt.Errorf("linear-to shaker grab: %w", err)
 	}
-	if _, err := b.linearMoveToPose(ctx, sw, grip.lift, shakerAllow...); err != nil {
+	if err := b.executePlan(ctx, plans[2], lift.opts, lift.label); err != nil {
 		return fmt.Errorf("linear-lift shaker before closing: %w", err)
 	}
 	if _, err := b.gripper.Grab(ctx, nil); err != nil {
@@ -345,9 +294,6 @@ func (b *bartender) returnBottle(ctx context.Context, bottleSw toggleswitch.Swit
 
 func (b *bartender) returnBottleAt(ctx context.Context, bottleSw toggleswitch.Switch, extra []AllowedCollision) error {
 	name := bottleSw.Name().ShortName()
-	if err := b.sidePrestage(ctx, name); err != nil {
-		return err
-	}
 	allowed := b.bottleSpotAllowed(name, extra)
 	if _, err := b.carryHeldLevel(ctx, bottleSw, poseCarryHover, allowed...); err != nil {
 		return fmt.Errorf("carry back to %s carry-hover: %w", name, err)
