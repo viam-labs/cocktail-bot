@@ -844,15 +844,12 @@ func (b *bartender) withAllowedCollisions(constraints *motionplan.Constraints, a
 	if len(filtered) == 0 {
 		return constraints
 	}
-	out := &motionplan.Constraints{}
-	if constraints != nil {
-		*out = *constraints
-	}
 	allows := make([]motionplan.CollisionSpecificationAllowedFrameCollisions, len(filtered))
 	for i, a := range filtered {
 		allows[i] = motionplan.CollisionSpecificationAllowedFrameCollisions{Frame1: a.Frame1, Frame2: a.Frame2}
 	}
-	out.CollisionSpecification = append(slices.Clip(out.CollisionSpecification), motionplan.CollisionSpecification{Allows: allows})
+	out := cloneConstraints(constraints)
+	out.AddCollisionSpecification(motionplan.CollisionSpecification{Allows: allows})
 	return out
 }
 
