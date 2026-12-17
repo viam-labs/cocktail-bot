@@ -303,17 +303,29 @@ func (b *bartender) freezeUnmovedArms(req *armplanning.PlanRequest) {
 	if len(freeze) == 0 {
 		return
 	}
-	out := &motionplan.Constraints{}
-	if req.Constraints != nil {
-		*out = *req.Constraints
-	}
-	out.FrozenFrameConstraint = slices.Clone(out.FrozenFrameConstraint)
+	out := cloneConstraints(req.Constraints)
 	for _, name := range freeze {
 		if !slices.ContainsFunc(out.FrozenFrameConstraint, func(c motionplan.FrozenFrameConstraint) bool { return c.Frame == name }) {
-			out.FrozenFrameConstraint = append(out.FrozenFrameConstraint, motionplan.FrozenFrameConstraint{Frame: name})
+			out.AddFrozenFrameConstraint(motionplan.FrozenFrameConstraint{Frame: name})
 		}
 	}
 	req.Constraints = out
+}
+
+// cloneConstraints copies c so a request can add to its constraints without changing ones other
+// requests share. TestCloneConstraintsCopiesEveryField fails if rdk adds a field this misses.
+func cloneConstraints(c *motionplan.Constraints) *motionplan.Constraints {
+	if c == nil {
+		return motionplan.NewEmptyConstraints()
+	}
+	out := motionplan.NewConstraints(
+		slices.Clone(c.LinearConstraint),
+		slices.Clone(c.PseudolinearConstraint),
+		slices.Clone(c.OrientationConstraint),
+		slices.Clone(c.CollisionSpecification),
+	)
+	out.FrozenFrameConstraint = slices.Clone(c.FrozenFrameConstraint)
+	return out
 }
 
 // goalsMoveArm reports whether any goal poses a frame carried by arm, or sets arm's joints away

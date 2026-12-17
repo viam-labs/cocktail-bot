@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -242,6 +243,29 @@ func TestFreezeUnmovedArmsFreezesOnlyArmsNoGoalMoves(t *testing.T) {
 		single.freezeUnmovedArms(req)
 		test.That(t, req.Constraints, test.ShouldBeNil)
 	})
+}
+
+func TestCloneConstraintsCopiesEveryField(t *testing.T) {
+	orig := &motionplan.Constraints{
+		LinearConstraint:       []motionplan.LinearConstraint{{LineToleranceMm: 1}},
+		PseudolinearConstraint: []motionplan.PseudolinearConstraint{{LineToleranceFactor: 2}},
+		OrientationConstraint:  []motionplan.OrientationConstraint{{OrientationToleranceDegs: 3}},
+		CollisionSpecification: []motionplan.CollisionSpecification{{Allows: []motionplan.CollisionSpecificationAllowedFrameCollisions{{Frame1: "a", Frame2: "b"}}}},
+		FrozenFrameConstraint:  []motionplan.FrozenFrameConstraint{{Frame: "c"}},
+	}
+	v := reflect.ValueOf(*orig)
+	for i := range v.NumField() {
+		test.That(t, v.Field(i).IsZero(), test.ShouldBeFalse)
+	}
+
+	clone := cloneConstraints(orig)
+	test.That(t, clone, test.ShouldResemble, orig)
+	clone.AddFrozenFrameConstraint(motionplan.FrozenFrameConstraint{Frame: "d"})
+	clone.AddLinearConstraint(motionplan.LinearConstraint{})
+	test.That(t, orig.FrozenFrameConstraint, test.ShouldHaveLength, 1)
+	test.That(t, orig.LinearConstraint, test.ShouldHaveLength, 1)
+
+	test.That(t, cloneConstraints(nil), test.ShouldResemble, motionplan.NewEmptyConstraints())
 }
 
 func TestPlanningArm2MoveKeepsArm1Still(t *testing.T) {
