@@ -214,7 +214,7 @@ func (b *bartender) inputsWithFridgeDoorAt(ctx context.Context, doorDegs float64
 	if err != nil {
 		return nil, nil, fmt.Errorf("build frame system: %w", err)
 	}
-	carried := []referenceframe.Frame{b.heldGeomFrame, b.heldStrainerFrame, b.heldShakerAttachmentFrame}
+	carried := []referenceframe.Frame{b.heldGeomFrame, b.heldStrainerFrame}
 	if slices.ContainsFunc(carried, func(f referenceframe.Frame) bool { return f != nil }) {
 		parent := fs.Frame(gripPointFrameName)
 		if parent == nil {
@@ -230,12 +230,9 @@ func (b *bartender) inputsWithFridgeDoorAt(ctx context.Context, doorDegs float64
 			}
 		}
 	}
-	for _, parked := range []referenceframe.Frame{b.parkedGeomFrame, b.parkedShakerAttachmentFrame} {
-		if parked == nil {
-			continue
-		}
-		if err := fs.AddFrame(parked, fs.World()); err != nil {
-			return nil, nil, fmt.Errorf("attach %q to world: %w", parked.Name(), err)
+	if b.parkedGeomFrame != nil {
+		if err := fs.AddFrame(b.parkedGeomFrame, fs.World()); err != nil {
+			return nil, nil, fmt.Errorf("attach parked geometry frame to world: %w", err)
 		}
 	}
 	armInputs, err := b.arm.CurrentInputs(ctx)
@@ -254,22 +251,15 @@ func (b *bartender) inputsWithFridgeDoorAt(ctx context.Context, doorDegs float64
 	return fs, fsInputs, nil
 }
 
-// absentObstacles are the obstacles left out of planning: glasses that aren't at the station, the
-// strainer's spot on its mount while the strainer rides on the shaker, and the shaker attachment's spot
-// at shaker-home while the shaker is away from it.
+// absentObstacles are the obstacles left out of planning: glasses that aren't at the station, and the
+// strainer's spot on its mount while the strainer rides on the shaker.
 func (b *bartender) absentObstacles() map[string]bool {
 	absent := b.absentGlassObstacles()
-	leaveOut := func(name string) {
+	if b.heldStrainerFrame != nil && b.cfg.StrainerObstacle != "" {
 		if absent == nil {
 			absent = map[string]bool{}
 		}
-		absent[name] = true
-	}
-	if b.heldStrainerFrame != nil && b.cfg.StrainerObstacle != "" {
-		leaveOut(b.cfg.StrainerObstacle)
-	}
-	if (b.heldShakerAttachmentFrame != nil || b.parkedShakerAttachmentFrame != nil) && b.cfg.ShakerAttachmentObstacle != "" {
-		leaveOut(b.cfg.ShakerAttachmentObstacle)
+		absent[b.cfg.StrainerObstacle] = true
 	}
 	return absent
 }
@@ -758,14 +748,13 @@ type AllowedCollision struct {
 // withAllowedCollisions returns a copy of constraints with ac added to its
 // collision-spec allow list, so callers can reuse constraints across moves
 // without allows leaking between them. Empty ac is a no-op. Allow
-// entries that reference a carried frame (held object, strainer, shaker attachment) that isn't attached, or
+// entries that reference a carried frame (held object, strainer) that isn't attached, or
 // an obstacle left out of planning, are dropped, since the planner rejects allow
 // entries whose frame doesn't exist in the current frame system.
 func (b *bartender) withAllowedCollisions(constraints *motionplan.Constraints, ac []AllowedCollision) *motionplan.Constraints {
 	absent := map[string]bool{
-		heldObjectFrameName:           b.heldGeomFrame == nil,
-		heldStrainerFrameName:         b.heldStrainerFrame == nil,
-		heldShakerAttachmentFrameName: b.heldShakerAttachmentFrame == nil,
+		heldObjectFrameName:   b.heldGeomFrame == nil,
+		heldStrainerFrameName: b.heldStrainerFrame == nil,
 	}
 	for name := range b.absentObstacles() {
 		absent[name] = true
@@ -799,14 +788,8 @@ func (b *bartender) withAllowedCollisions(constraints *motionplan.Constraints, a
 // held-object frame to overlap the obstacle, so the pickup, release, and lift-away moves can plan through what
 // would otherwise be the obstacle's volume. Returns nil when no obstacle is
 // configured — the move then plans with no override.
-// The shaker's own obstacle also covers the attachment on its rim as the shaker sets down or lifts off.
 func (b *bartender) pickupAllowedCollisions(key string) []AllowedCollision {
-	obstacle := b.cfg.PickupObstacles[key]
-	allowed := b.heldVsObstacleAllowed(obstacle)
-	if key == shakerPickupKey && obstacle != "" {
-		allowed = append(allowed, AllowedCollision{Frame1: heldShakerAttachmentFrameName, Frame2: obstacle})
-	}
-	return allowed
+	return b.heldVsObstacleAllowed(b.cfg.PickupObstacles[key])
 }
 
 // heldVsObstacleAllowed lets the claws and the held object enter obstacle, e.g. a shaker lip over a glass rim.
@@ -832,10 +815,9 @@ var armLinkSuffixes = []string{"link_base", "link1", "link2", "link3", "link4", 
 // named obstacle the planner should skip when the gripper is near it with
 // something in the claws. Covers the gripper (claws, case-gripper), the full
 // arm (link_base through link6), and the held object so brush-pasts anywhere
-// along the arm or gripper housing don't fail planning. The attachment on the
-// shaker's rim may go wherever the shaker may.
+// along the arm or gripper housing don't fail planning.
 func (b *bartender) gripperAllowedVsObstacle(obstacle string) []AllowedCollision {
-	out := make([]AllowedCollision, 0, 3+len(armLinkSuffixes)+3)
+	out := make([]AllowedCollision, 0, 3+len(armLinkSuffixes)+2)
 	out = append(out,
 		AllowedCollision{Frame1: "claws-middle", Frame2: obstacle},
 		AllowedCollision{Frame1: b.cfg.GripperName + ":claws", Frame2: obstacle},
@@ -847,7 +829,6 @@ func (b *bartender) gripperAllowedVsObstacle(obstacle string) []AllowedCollision
 	out = append(out,
 		AllowedCollision{Frame1: heldObjectFrameName, Frame2: obstacle},
 		AllowedCollision{Frame1: heldStrainerFrameName, Frame2: obstacle},
-		AllowedCollision{Frame1: heldShakerAttachmentFrameName, Frame2: obstacle},
 	)
 	return out
 }
@@ -904,8 +885,6 @@ func (b *bartender) poseAllowedCollisions(pd *poseData) []AllowedCollision {
 // when something is in the gripper: only the bodies the held object is clamped
 // against (gripper and wrist link), which the capsule overlaps by construction,
 // and the same for a strainer riding on the shaker, which also sits on it.
-// The attachment on the shaker's rim may touch the shaker and strainer, but
-// not the gripper or wrist it isn't clamped against.
 // The rest of the arm stays checked — a long bottle can physically swing into
 // the base or lower links. Returns nil when nothing is held.
 func (b *bartender) armAndGripperVsHeldAllowed() []AllowedCollision {
@@ -916,12 +895,6 @@ func (b *bartender) armAndGripperVsHeldAllowed() []AllowedCollision {
 	if b.heldStrainerFrame != nil {
 		out = append(out, clampedAllowed(b.cfg, heldStrainerFrameName)...)
 		out = append(out, AllowedCollision{Frame1: heldObjectFrameName, Frame2: heldStrainerFrameName})
-	}
-	if b.heldShakerAttachmentFrame != nil {
-		out = append(out,
-			AllowedCollision{Frame1: heldObjectFrameName, Frame2: heldShakerAttachmentFrameName},
-			AllowedCollision{Frame1: heldStrainerFrameName, Frame2: heldShakerAttachmentFrameName},
-		)
 	}
 	return out
 }
