@@ -91,13 +91,10 @@ func (b *bartender) pickupFridgeBottle(ctx context.Context, bottleSw toggleswitc
 	return trip, nil
 }
 
-// bottleSpotAllowed is what moves to and from a bottle spot may touch: the spot's own bottle, the
-// bottles protector, and the loading protector, which only the loading spot opens.
+// bottleSpotAllowed is what moves to and from a bottle spot may touch: the spot's own bottle and the
+// bottles protector.
 func (b *bartender) bottleSpotAllowed(name string, extra []AllowedCollision) []AllowedCollision {
 	allowed := append(b.pickupAllowedCollisions(name), b.bottlesProtectorAllowed()...)
-	if name == b.cfg.LoadingSpotSwitchName {
-		allowed = append(allowed, b.loadingProtectorAllowed()...)
-	}
 	return append(allowed, extra...)
 }
 
