@@ -62,8 +62,17 @@ func (b *bartender) syncedPourTilt(ctx context.Context, approach, preTilt, tilt 
 		return fmt.Errorf("start-state link check (should be identity since we just measured it): %w", cerr)
 	}
 
+	// Arm-1's held shaker is allowed over the station's glass obstacle through
+	// the caller's overGlass. Arm-2's strainer is a separate carried frame, so
+	// it needs its own allow against the same glass obstacle — otherwise the
+	// strainer paddle clips the glass volume during the tilt and the planner
+	// rejects every IK solution.
+	strainerAllowed := b.strainerOnShakerAllowed()
+	if b.stationObstacle != "" {
+		strainerAllowed = append(strainerAllowed, AllowedCollision{Frame1: arm2HeldObjectFrameName, Frame2: b.stationObstacle})
+	}
 	withLink := func(c *motionplan.Constraints) *motionplan.Constraints {
-		out := b.withAllowedCollisions(c, b.strainerOnShakerAllowed())
+		out := b.withAllowedCollisions(c, strainerAllowed)
 		if out == nil {
 			out = &motionplan.Constraints{}
 		}
