@@ -116,7 +116,7 @@ func serveTestBartender(t *testing.T, poses map[string]servePose) (*bartender, *
 	return b, sw, &moves
 }
 
-// heldServeFrameSystem is a UR5e (ee_link renamed link6) with a gripper, so the planner finds every geometry
+// heldServeFrameSystem is a UR5e (ee_link renamed link_6) with a gripper, so the planner finds every geometry
 // that armAndGripperVsHeldAllowed names.
 func heldServeFrameSystem(t *testing.T) []*referenceframe.FrameSystemPart {
 	t.Helper()
@@ -124,7 +124,7 @@ func heldServeFrameSystem(t *testing.T) []*referenceframe.FrameSystemPart {
 	test.That(t, err, test.ShouldBeNil)
 	armJSON, err := json.Marshal(ur5e.ModelConfig())
 	test.That(t, err, test.ShouldBeNil)
-	armModel, err := referenceframe.UnmarshalModelJSON([]byte(strings.ReplaceAll(string(armJSON), "ee_link", "link6")), "arm")
+	armModel, err := referenceframe.UnmarshalModelJSON([]byte(strings.ReplaceAll(string(armJSON), "ee_link", "link_6")), "arm")
 	test.That(t, err, test.ShouldBeNil)
 	gripperModel, err := referenceframe.UnmarshalModelJSON([]byte(`{"name": "gripper", "links": [
 		{"id": "case-gripper", "parent": "world", "geometry": {"type": "box", "x": 10, "y": 10, "z": 10, "translation": {"x": 0, "y": 0, "z": 300}}},
