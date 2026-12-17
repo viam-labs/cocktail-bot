@@ -18,7 +18,16 @@ type Config struct {
 	// Optional second arm. When set, it is treated as a stationary obstacle in the frame system —
 	// its real joint positions are seeded into planning, but no motion is ever issued to it.
 	// Reserved for the upcoming linked two-arm moves.
-	Arm2Name              string              `json:"arm2_name,omitempty"`
+	Arm2Name string `json:"arm2_name,omitempty"`
+	// Switcher holding the poses the strainer-holding arm-2 moves through for the strainer-during-pour feature
+	// (pour-strainer-home, pour-strainer-over-shaker, pour-strainer-on-shaker). component_name must be arm2_name.
+	// When set together with arm2_name and shaker_strainer_offset, serveFromShakerAt caps the shaker with the
+	// strainer before the pour tilt and lifts it off afterward. Empty disables the feature.
+	PourStrainerSwitchName string `json:"pour_strainer_switch_name,omitempty"`
+	// Offset of arm-2's end-effector relative to arm-1's end-effector while the strainer is seated on the shaker.
+	// Measured once with arm-1 at serve-approach and arm-2 at pour-strainer-on-shaker. Required when
+	// pour_strainer_switch_name is set.
+	ShakerStrainerOffset  *StrainerOffset     `json:"shaker_strainer_offset,omitempty"`
 	GripperName           string              `json:"gripper_name"`
 	PoseSwitcherNames     []string            `json:"pose_switcher_names"`
 	HeldBottleGeometry    *HeldObjectGeometry `json:"held_bottle_geometry,omitempty"`
@@ -76,6 +85,41 @@ type Config struct {
 	// Pourer oz (string key, e.g. "1.5") → dwell ms at the tilt; sizes not listed use pour_into_shaker_dwell_ms.
 	PourDwellMsByPourerOz map[string]int `json:"pour_dwell_ms_by_pourer_oz,omitempty"`
 	Fridge                *Fridge        `json:"fridge,omitempty"`
+}
+
+// StrainerOffset is the pose6 offset of arm-2's end-effector relative to arm-1's end-effector
+// while the strainer sits seated on the shaker during the pour tilt.
+type StrainerOffset struct {
+	XMM      float64 `json:"x_mm"`
+	YMM      float64 `json:"y_mm"`
+	ZMM      float64 `json:"z_mm"`
+	OX       float64 `json:"o_x"`
+	OY       float64 `json:"o_y"`
+	OZ       float64 `json:"o_z"`
+	ThetaDeg float64 `json:"theta_deg"`
+	// PositionToleranceMM is the slack the relative-pose constraint allows during planning and execution.
+	PositionToleranceMM float64 `json:"position_tolerance_mm,omitempty"`
+	// OrientationToleranceDegs is the orientation slack for the same constraint.
+	OrientationToleranceDegs float64 `json:"orientation_tolerance_degs,omitempty"`
+}
+
+const (
+	defaultStrainerPositionToleranceMM      = 3.0
+	defaultStrainerOrientationToleranceDegs = 2.0
+)
+
+func (s *StrainerOffset) positionToleranceMM() float64 {
+	if s.PositionToleranceMM > 0 {
+		return s.PositionToleranceMM
+	}
+	return defaultStrainerPositionToleranceMM
+}
+
+func (s *StrainerOffset) orientationToleranceDegs() float64 {
+	if s.OrientationToleranceDegs > 0 {
+		return s.OrientationToleranceDegs
+	}
+	return defaultStrainerOrientationToleranceDegs
 }
 
 // ShakerCleaning is the v1 feature flag for rinsing the shaker on the cleaner
@@ -210,6 +254,9 @@ func (c *Config) Validate(path string) ([]string, []string, error) {
 			return nil, nil, err
 		}
 	}
+	if err := c.validatePourStrainer(path, switcherSet); err != nil {
+		return nil, nil, err
+	}
 	deps := []string{
 		framesystem.PublicServiceName.String(),
 		arm.Named(c.ArmName).String(),
@@ -245,6 +292,31 @@ func (c *Config) Validate(path string) ([]string, []string, error) {
 		optional = append(optional, vision.Named(c.GlassFinderName).String())
 	}
 	return deps, optional, nil
+}
+
+// validatePourStrainer checks that the strainer-during-pour fields are all set together
+// and reference arm-2. All three must be present together or absent together.
+func (c *Config) validatePourStrainer(path string, switcherSet map[string]struct{}) error {
+	hasSwitch := c.PourStrainerSwitchName != ""
+	hasOffset := c.ShakerStrainerOffset != nil
+	hasArm2 := c.Arm2Name != ""
+	if !hasSwitch && !hasOffset {
+		return nil
+	}
+	if !hasSwitch || !hasOffset {
+		return errors.New(path + ": pour_strainer_switch_name and shaker_strainer_offset must be set together")
+	}
+	if !hasArm2 {
+		return errors.New(path + ": pour_strainer_switch_name requires arm2_name")
+	}
+	if _, ok := switcherSet[c.PourStrainerSwitchName]; !ok {
+		return fmt.Errorf("%s: pour_strainer_switch_name %q is not in pose_switcher_names", path, c.PourStrainerSwitchName)
+	}
+	return nil
+}
+
+func (c *Config) pourStrainerEnabled() bool {
+	return c.PourStrainerSwitchName != "" && c.ShakerStrainerOffset != nil && c.Arm2Name != ""
 }
 
 func (c *Config) dataDir() string {
