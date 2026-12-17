@@ -101,7 +101,8 @@ func (b *bartender) syncedPourTilt(ctx context.Context, approach, preTilt, tilt 
 	}
 
 	start := time.Now()
-	plans, _, err := armplanning.PlanMotionSequence(ctx, b.logger, reqs, &armplanning.SequenceOptions{BacktrackBranchFactor: 5})
+	// 1 turns backtracking off: these moves fail at their goals (reach, collisions), which no earlier ending fixes.
+	plans, _, err := armplanning.PlanMotionSequence(ctx, b.logger, reqs, &armplanning.SequenceOptions{BacktrackBranchFactor: 1})
 	for i, req := range reqs {
 		var p motionplan.Plan
 		if i < len(plans) {
