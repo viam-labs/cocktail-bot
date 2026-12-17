@@ -275,6 +275,7 @@ func (b *bartender) planMotion(ctx context.Context, req *armplanning.PlanRequest
 		}
 	}
 	b.logger.Infof("plan %s: held attached=%v, frames=%v", label, hasHeld, req.FrameSystem.FrameNames())
+	b.freezeArm2(req)
 	start := time.Now()
 	plan, _, err := armplanning.PlanMotion(ctx, b.logger, req)
 	duration := time.Since(start).Round(time.Millisecond)
@@ -284,6 +285,24 @@ func (b *bartender) planMotion(ctx context.Context, req *armplanning.PlanRequest
 	}
 	b.logger.Infof("planned %s in %s", label, duration)
 	return plan, nil
+}
+
+// freezeArm2 pins the second arm at its start inputs. Left unfrozen, the planner nudges it out
+// of the way in plans we never execute on it, and backtracking spends its retries varying it.
+func (b *bartender) freezeArm2(req *armplanning.PlanRequest) {
+	name := b.cfg.Arm2Name
+	if b.arm2 == nil || name == "" || req.FrameSystem.Frame(name) == nil {
+		return
+	}
+	out := &motionplan.Constraints{}
+	if req.Constraints != nil {
+		*out = *req.Constraints
+	}
+	if slices.ContainsFunc(out.FrozenFrameConstraint, func(c motionplan.FrozenFrameConstraint) bool { return c.Frame == name }) {
+		return
+	}
+	out.FrozenFrameConstraint = append(slices.Clone(out.FrozenFrameConstraint), motionplan.FrozenFrameConstraint{Frame: name})
+	req.Constraints = out
 }
 
 func (b *bartender) savePlan(ctx context.Context, req *armplanning.PlanRequest, plan motionplan.Plan, label string) {
@@ -514,6 +533,7 @@ func (b *bartender) planPoseSequence(ctx context.Context, seqLabel string, moves
 		if berr != nil {
 			return nil, fmt.Errorf("build %s: %w", mv.label, berr)
 		}
+		b.freezeArm2(req)
 		reqs[i] = req
 	}
 	start := time.Now()
