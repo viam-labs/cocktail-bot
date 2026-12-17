@@ -52,37 +52,85 @@ func (b *bartender) cleanShaker(ctx context.Context, req cleanShakerRequest) err
 // on the cleaner, which sprays while the shaker is pressed onto it, and ends
 // holding it upright at cleaner-hover. The grip must be low enough to flip it.
 func (b *bartender) cleanHeldShaker(ctx context.Context, sw toggleswitch.Switch, req cleanShakerRequest) error {
+	station := sw.Name().ShortName()
 	cleanerAllow := b.cleanerAllowed()
-	if _, err := b.carryHeldLevel(ctx, sw, poseCleanerHover, cleanerAllow...); err != nil {
+
+	// cleaner-mid-hover forces the ~180° wrist flip to go the positive direction
+	// so the shaker opening doesn't pass over the table.
+	toHover, err := b.carryHeldLevelSwitchMove(ctx, sw, poseCleanerHover, cleanerAllow, nil)
+	if err != nil {
+		return fmt.Errorf("fetch cleaner-hover: %w", err)
+	}
+	toMidDown, err := b.poseSwitchMove(ctx, sw, poseCleanerMidHover, cleanerAllow, nil)
+	if err != nil {
+		return fmt.Errorf("fetch cleaner-mid-hover (down): %w", err)
+	}
+	toFlip, err := b.poseSwitchMove(ctx, sw, poseCleanerFlipHover, cleanerAllow, nil)
+	if err != nil {
+		return fmt.Errorf("fetch cleaner-flip-hover: %w", err)
+	}
+	toApproach, err := b.linearCarrySwitchMove(ctx, sw, poseCleanerApproach, cleanerAllow, nil)
+	if err != nil {
+		return fmt.Errorf("fetch cleaner-approach (down): %w", err)
+	}
+	toPress, err := b.linearCarrySwitchMove(ctx, sw, poseCleanerPress, cleanerAllow, nil)
+	if err != nil {
+		return fmt.Errorf("fetch cleaner-press: %w", err)
+	}
+	preRinse, err := b.planPoseSequence(ctx, "clean:to-press:"+station, []seqMove{toHover, toMidDown, toFlip, toApproach, toPress})
+	if err != nil {
+		return err
+	}
+	if err := b.executePlan(ctx, preRinse[0], toHover.opts, toHover.label); err != nil {
 		return fmt.Errorf("carry to cleaner-hover: %w", err)
 	}
-	// Mid-hover forces the ~180° wrist flip to go the positive direction so the
-	// shaker opening doesn't pass over the table.
-	if _, err := b.moveArmToPoseOnSwitch(ctx, sw, poseCleanerMidHover, cleanerAllow...); err != nil {
+	if err := b.executePlan(ctx, preRinse[1], toMidDown.opts, toMidDown.label); err != nil {
 		return fmt.Errorf("mid-hover before flipping shaker upside down: %w", err)
 	}
-	if _, err := b.moveArmToPoseOnSwitch(ctx, sw, poseCleanerFlipHover, cleanerAllow...); err != nil {
+	if err := b.executePlan(ctx, preRinse[2], toFlip.opts, toFlip.label); err != nil {
 		return fmt.Errorf("flip shaker upside down at cleaner-hover: %w", err)
 	}
-	if _, err := b.linearCarryToPose(ctx, sw, poseCleanerApproach, cleanerAllow...); err != nil {
+	if err := b.executePlan(ctx, preRinse[3], toApproach.opts, toApproach.label); err != nil {
 		return fmt.Errorf("linear-lower to cleaner-approach: %w", err)
 	}
-	if _, err := b.linearCarryToPose(ctx, sw, poseCleanerPress, cleanerAllow...); err != nil {
+	if err := b.executePlan(ctx, preRinse[4], toPress.opts, toPress.label); err != nil {
 		return fmt.Errorf("linear-press onto cleaner: %w", err)
 	}
+
 	if err := b.rinse(ctx, req); err != nil {
 		return err
 	}
-	if _, err := b.linearCarryToPose(ctx, sw, poseCleanerApproach, cleanerAllow...); err != nil {
+
+	fromPress, err := b.linearCarrySwitchMove(ctx, sw, poseCleanerApproach, cleanerAllow, nil)
+	if err != nil {
+		return fmt.Errorf("fetch cleaner-approach (up): %w", err)
+	}
+	fromApproach, err := b.linearCarrySwitchMove(ctx, sw, poseCleanerFlipHover, cleanerAllow, nil)
+	if err != nil {
+		return fmt.Errorf("fetch cleaner-flip-hover (up): %w", err)
+	}
+	toMidUp, err := b.poseSwitchMove(ctx, sw, poseCleanerMidHover, cleanerAllow, nil)
+	if err != nil {
+		return fmt.Errorf("fetch cleaner-mid-hover (up): %w", err)
+	}
+	toHoverBack, err := b.poseSwitchMove(ctx, sw, poseCleanerHover, cleanerAllow, nil)
+	if err != nil {
+		return fmt.Errorf("fetch cleaner-hover (upright): %w", err)
+	}
+	postRinse, err := b.planPoseSequence(ctx, "clean:to-hover:"+station, []seqMove{fromPress, fromApproach, toMidUp, toHoverBack})
+	if err != nil {
+		return err
+	}
+	if err := b.executePlan(ctx, postRinse[0], fromPress.opts, fromPress.label); err != nil {
 		return fmt.Errorf("linear-release from cleaner: %w", err)
 	}
-	if _, err := b.linearCarryToPose(ctx, sw, poseCleanerFlipHover, cleanerAllow...); err != nil {
+	if err := b.executePlan(ctx, postRinse[1], fromApproach.opts, fromApproach.label); err != nil {
 		return fmt.Errorf("linear-retreat to cleaner-flip-hover: %w", err)
 	}
-	if _, err := b.moveArmToPoseOnSwitch(ctx, sw, poseCleanerMidHover, cleanerAllow...); err != nil {
+	if err := b.executePlan(ctx, postRinse[2], toMidUp.opts, toMidUp.label); err != nil {
 		return fmt.Errorf("mid-hover before flipping shaker upright: %w", err)
 	}
-	if _, err := b.moveArmToPoseOnSwitch(ctx, sw, poseCleanerHover, cleanerAllow...); err != nil {
+	if err := b.executePlan(ctx, postRinse[3], toHoverBack.opts, toHoverBack.label); err != nil {
 		return fmt.Errorf("flip shaker upright at cleaner-hover: %w", err)
 	}
 	return nil
