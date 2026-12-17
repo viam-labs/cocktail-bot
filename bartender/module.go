@@ -54,9 +54,11 @@ type bartender struct {
 	glassFinder     vision.Service
 	mixerPower      toggleswitch.Switch
 	cleanerPower    toggleswitch.Switch
-	queueStop       chan struct{}
-	queueDone       chan struct{}
-	dataStore       *dataStore
+	// Scale sensors that resolved, by name; a vessel whose scale is missing gets timed pours.
+	pourScales map[string]sensor.Sensor
+	queueStop  chan struct{}
+	queueDone  chan struct{}
+	dataStore  *dataStore
 
 	// runMu makes queued drinks and manual commands mutually exclusive on the arm.
 	runMu      sync.Mutex
@@ -194,6 +196,19 @@ func newBartender(ctx context.Context, deps resource.Dependencies, conf resource
 		} else {
 			b.glassFinder = gf
 		}
+	}
+
+	for _, name := range cfg.pourScaleNames() {
+		s, err := sensor.FromProvider(deps, name)
+		if err != nil {
+			logger.Warnf("optional pour scale %q not available: %v; pours it would measure are timed instead until a later reconfigure attaches it",
+				name, err)
+			continue
+		}
+		if b.pourScales == nil {
+			b.pourScales = map[string]sensor.Sensor{}
+		}
+		b.pourScales[name] = s
 	}
 
 	if cfg.MixerPowerSwitchName != "" {

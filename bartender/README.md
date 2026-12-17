@@ -25,6 +25,7 @@ Orchestrates the full drink cycle: ice → pour → mix → strain (fit the hand
 | `max_pour_offset_mm` | number | Optional | Max world-frame shift of `serve-approach`/`serve-tilt` from their saved positions; glasses beyond fail before pickup. | 300 |
 | `pour_into_shaker_dwell_ms` | int | Optional | Dwell at the tilt on each pour from a bottle, into the shaker or a glass, when the bottle's pourer size is not in `pour_dwell_ms_by_pourer_oz`. | 500 |
 | `pour_dwell_ms_by_pourer_oz` | object | Optional | Map of pourer size in oz (string key, e.g. `"1.5"`) → dwell ms at the tilt on each pour from a bottle with that pourer. Pourer sizes are set per ingredient in the inventory. Example: `{"0.5": 1500, "1": 2500, "1.5": 3500}`. |  |
+| `pour_scale` | object | Optional | Load cells that turn bottle pours into pours by weight. See below. |  |
 | `pour_vel_degs_per_sec` | number | Optional | Angular velocity on pour-tilt moves. Arm default otherwise. |  |
 | `pour_acc_degs_per_sec2` | number | Optional | Angular acceleration on pour-tilt moves. |  |
 | `serve_vel_degs_per_sec` | number | Optional | Angular velocity on serve-tilt moves. When unset, falls back to per-pose vel on `serve-tilt`. |  |
@@ -73,6 +74,7 @@ Each glass names the pose switcher holding its taught poses, the same way each b
 | `image` | string | Optional | Outline the web app draws: `highball`, `martini`, `rocks`, `coupe` or `wine` (stemless). | `rocks` |
 | `pose_switcher` | string | Required | Switch in `pose_switcher_names` holding this glass's `serve-approach`, optional `serve-pre-tilt` and `serve-tilt` (used by drinks made in the shaker) and `direct-pour-approach`, `direct-pour-tilt` and `direct-pour-recover` (used by drinks poured straight from the bottle). |  |
 | `obstacle` | string | Optional | Obstacle modeling this glass, a component such as `erh:vmodutils:obstacle`. The gripper and held shaker or bottle may intersect it while pouring into the glass. | `default_glass_obstacle` |
+| `scale` | string | Optional | Scale sensor under this glass's spot, for direct pours by weight. See `pour_scale`. | `pour_scale.glass_sensor_name` |
 
 A serve moves the shaker from `serve-approach` to `serve-tilt` at the serve speed (`serve_vel_degs_per_sec`, else `serve-tilt`'s own), since that tilt is the pour. Add an optional `serve-pre-tilt` pose on the same switch, tilted to just before liquid reaches the shaker lip, and the shaker gets there at `serve-pre-tilt`'s own speed (the arm's default when unset) and only tilts the rest of the way slowly.
 
@@ -86,6 +88,47 @@ A serve moves the shaker from `serve-approach` to `serve-tilt` at the serve spee
 A recipe with no glass serves at `recipe_defaults.serve_station`, and its direct pours use the first pose switcher that defines the `direct-pour-*` poses.
 
 Only one glass is at the station at a time, so motion planning includes only one glass obstacle: the glass of the order being made, or of the last order made, since that glass stays until someone takes it. Every other glass obstacle and `default_glass_obstacle` is left out, along with any `allowed_obstacles` entry that names one. A recipe with no glass, and every move before the first order, uses `default_glass_obstacle`, as does a glass with no `obstacle`. Glass obstacles are dependencies, so the service won't start if one is missing.
+
+##### `pour_scale`
+
+With a load cell under a vessel, bottle pours into it stop by weight instead of by time. The bartender reads the scale before the tilt, watches the weight rise while the bottle is tilted, and brings the bottle upright once the target has arrived. `pour_into_shaker` and the shaker pours of `make_cocktail` use the shaker's scale, where the shaker sits during pours; drinks poured straight from the bottle use the scale under the serving glass. Each scale is optional and independent.
+
+A scale is any sensor whose readings include `weight` in **grams**, such as `viam:mux-scale:nau7802`. Calibrate it with a known mass in grams, and set its `allow_negative_weight` so a zero offset that has drifted high can't clamp readings. It needs no tare: only the weight gained during the pour is used.
+
+| Name | Type | Inclusion | Description | Default |
+| --- | --- | --- | --- | --- |
+| `shaker_sensor_name` | string | Optional | Scale under the shaker where bottles pour into it. |  |
+| `glass_sensor_name` | string | Optional | Scale under the serving glass, for glasses that name no `scale` of their own and recipes with no glass. |  |
+| `grams_per_oz` | number | Optional | Weight of one fluid oz. The default suits 80-proof spirits. | 28 |
+| `grams_per_oz_by_ingredient` | object | Optional | Per-ingredient override for denser pours, e.g. `{"simple-syrup": 37, "lime-juice": 30.5}`. |  |
+| `stop_early_g` | number | Optional | The bottle starts back upright this many grams short of the target, to cover what still flows while it un-tilts. | 0 |
+| `tolerance_g` | number | Optional | Once the weight has settled, a shortfall larger than this gets another tilt. | 2 |
+| `stall_ms` | int | Optional | A tilt ends once the weight has stopped rising for this long. | 1500 |
+| `settle_ms` | int | Optional | Wait after the bottle is upright before the settled reading. | 500 |
+| `max_tilt_ms` | int | Optional | Longest a single tilt is held. | 15000 |
+| `max_tilts` | int | Optional | Most tilts one pour may take. | 8 |
+
+A tilt ends at the target or when the weight stalls, so both kinds of pourer work. A free-flow pourer gives the whole pour in one tilt. A measured pourer gives one dose, stalls, and is righted and tilted again until the target is reached, which also means a measured pour no longer has to be a whole number of doses, and an ingredient needs no pourer size at all.
+
+Each pour logs its target, what arrived and the difference. To tune `stop_early_g`, pour a few times and set it to the typical overshoot. If small pours overshoot before the tilt has even finished, lower `pour_vel_degs_per_sec`: the scale is only read once the bottle has reached its tilt pose.
+
+The pour fails, after putting the bottle back in its slot, when two tilts in a row deliver nothing (empty bottle, blocked pourer, or no glass on the glass scale) or when `max_tilts` is used up with the pour still short.
+
+Pours are timed, as they are with no `pour_scale`, when:
+
+- the vessel has no scale configured, or the sensor was not available when the bartender started (a warning is logged at startup);
+- the scale returns an error or no `weight` partway through. The bartender logs a warning and finishes the rest with whole tilts of the bottle's pourer size, rounded to the nearest dose. An ingredient with no pourer size has nothing to time against, so its pour fails instead.
+
+Timed pours still need each amount to be a whole number of pourer doses, so `make_cocktail` only accepts other amounts for drinks whose vessel has a working scale. Commands that take a `pour_ms` (`pickup_pour_return`, `pour_into_glasses`, `find_and_pour`) are always timed.
+
+```json
+"pour_scale": {
+  "shaker_sensor_name": "shaker-scale",
+  "glass_sensor_name": "glass-scale",
+  "grams_per_oz_by_ingredient": {"simple-syrup": 37},
+  "stop_early_g": 3
+}
+```
 
 ##### `recipe_defaults`
 
@@ -260,7 +303,7 @@ Primitives, vision-driven commands, `attach_strainer`, `return_strainer`, `execu
 | Command | Shape |
 | --- | --- |
 | `dispense_ice` | `{"station": "ice-station", "dwell_ms": 3000}` |
-| `pour_into_shaker` | `{"bottle": "vodka", "oz": 1.5}` |
+| `pour_into_shaker` | `{"bottle": "vodka", "oz": 1.5}` — returns `tilts`, plus `measured_oz` when the whole pour was stopped by weight (see `pour_scale`). |
 | `mix` | `{"station": "mixer", "dwell_ms": 10000}` |
 | `stir` | `{"station": "stir-station", "dwell_ms": 20000}` — `stir-storage-hover` → open → linear down to `stir-storage-place` → close (stirrer held) → linear up to `stir-storage-hover` → `stir-hover` → linear down to `stir-insert` → circles around `stir-insert` for `dwell_ms` → linear back to `stir-hover` → `stir-storage-hover` → linear down to `stir-storage-place` → open (stirrer released) → linear up to `stir-storage-hover`. `stir-storage-hover` must be high enough that the held stirrer clears its storage. When `stir-hover` is a joint-space pose the carry ends at exactly those joints, and the retract goes straight up to where those joints put the arm. Circle size comes from `circle_radius_mm` (default 10) and `circle_points_per_rev` (default 8, min 4) on the `stir-insert` pose. |
 | `attach_strainer` | `{}` or `{"strain_flow": "strain-flow"}` (defaults to `recipe_defaults.strain_flow`) — the shaker must be in the gripper. Carry level to `strainer-hover` → linear under the strainer to `strainer-approach` (may enter the mount shield) → linear up into the strainer to `strainer-seat` (may touch the strainer), where the strainer becomes part of what the arm carries → twist to `strainer-lock` → linear back off the mount to `strainer-retreat`. A strain step in a recipe runs this, picking the shaker up from shaker-home first when a stir left it there. |

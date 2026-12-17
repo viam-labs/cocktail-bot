@@ -9,7 +9,13 @@ import (
 
 // validateSteps catches step problems that would otherwise surface partway
 // through a drink, after earlier steps have already poured or iced.
-func (b *bartender) validateSteps(steps []RecipeStep) error {
+func (b *bartender) validateSteps(plan drinkPlan) error {
+	steps := plan.steps
+	// Pours go where makeCocktail sends them, and are measured when that vessel has a scale.
+	scale := b.glassScale(plan.glass)
+	if usesShaker(steps) {
+		scale = b.shakerScale()
+	}
 	var problems []string
 	for i, step := range steps {
 		switch step.Kind {
@@ -18,7 +24,7 @@ func (b *bartender) validateSteps(steps []RecipeStep) error {
 				problems = append(problems, fmt.Sprintf("step %d: pour ingredient is required", i+1))
 				continue
 			}
-			if _, err := b.resolvePour(step.Ingredient, step.Oz); err != nil {
+			if _, err := b.resolvePour(step.Ingredient, step.Oz, scale != nil); err != nil {
 				problems = append(problems, fmt.Sprintf("%s: %v", step.Ingredient, err))
 			}
 		case "ice":
@@ -82,7 +88,7 @@ func (b *bartender) makeCocktail(ctx context.Context, plan drinkPlan) error {
 			}
 			b.setPhase(fmt.Sprintf("Pouring %s (step %d of %d)", step.Ingredient, i+1, len(steps)))
 			if shaker {
-				if err := b.pourIntoShaker(ctx, step.Ingredient, step.Oz); err != nil {
+				if _, err := b.pourIntoShaker(ctx, step.Ingredient, step.Oz); err != nil {
 					return fmt.Errorf("step %d pour %s into shaker: %w", i+1, step.Ingredient, err)
 				}
 			} else {

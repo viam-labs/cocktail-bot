@@ -130,14 +130,14 @@ func TestValidateStepsStrain(t *testing.T) {
 	b := &bartender{cfg: &Config{StrainerObstacle: "strainer"}}
 	ice, shake, strain := RecipeStep{Kind: "ice"}, RecipeStep{Kind: "mix", MixMode: "shake"}, RecipeStep{Kind: "strain"}
 
-	test.That(t, b.validateSteps([]RecipeStep{ice, shake, strain}), test.ShouldBeNil)
+	test.That(t, b.validateSteps(drinkPlan{steps: []RecipeStep{ice, shake, strain}}), test.ShouldBeNil)
 
-	err := b.validateSteps([]RecipeStep{ice, strain, shake})
+	err := b.validateSteps(drinkPlan{steps: []RecipeStep{ice, strain, shake}})
 	test.That(t, err, test.ShouldNotBeNil)
 	test.That(t, err.Error(), test.ShouldContainSubstring, "step 3 mix: must come before the strain step")
 
 	b.cfg.StrainerObstacle = ""
-	err = b.validateSteps([]RecipeStep{ice, shake, strain})
+	err = b.validateSteps(drinkPlan{steps: []RecipeStep{ice, shake, strain}})
 	test.That(t, err, test.ShouldNotBeNil)
 	test.That(t, err.Error(), test.ShouldContainSubstring, "strainer_obstacle is not configured")
 }

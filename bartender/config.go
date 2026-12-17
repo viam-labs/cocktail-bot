@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
+	"time"
 
 	"go.viam.com/rdk/components/arm"
 	"go.viam.com/rdk/components/gripper"
@@ -76,6 +78,146 @@ type Config struct {
 	// Pourer oz (string key, e.g. "1.5") → dwell ms at the tilt; sizes not listed use pour_into_shaker_dwell_ms.
 	PourDwellMsByPourerOz map[string]int `json:"pour_dwell_ms_by_pourer_oz,omitempty"`
 	Fridge                *Fridge        `json:"fridge,omitempty"`
+	PourScale             *PourScale     `json:"pour_scale,omitempty"`
+}
+
+// PourScale turns bottle pours into closed-loop pours: the bartender watches a load cell under the
+// vessel while the bottle is tilted and brings it upright once the target weight has arrived.
+// Scales must report "weight" in grams. A vessel with no scale gets timed pours.
+type PourScale struct {
+	ShakerSensorName string `json:"shaker_sensor_name,omitempty"`
+	// Scale under the serving glass, for glasses that name no scale of their own.
+	GlassSensorName string `json:"glass_sensor_name,omitempty"`
+	// Weight of one fluid oz (default 28, an 80-proof spirit).
+	GramsPerOz             float64            `json:"grams_per_oz,omitempty"`
+	GramsPerOzByIngredient map[string]float64 `json:"grams_per_oz_by_ingredient,omitempty"`
+	// Grams short of the target at which the bottle starts back upright, to cover what still
+	// flows while it un-tilts (default 0).
+	StopEarlyG float64 `json:"stop_early_g,omitempty"`
+	// A settled shortfall larger than this gets another tilt (default 2).
+	ToleranceG float64 `json:"tolerance_g,omitempty"`
+	// A tilt ends once the weight has stopped rising for this long (default 1500).
+	StallMs int `json:"stall_ms,omitempty"`
+	// Wait after the bottle is upright before the settled reading (default 500).
+	SettleMs  int `json:"settle_ms,omitempty"`
+	MaxTiltMs int `json:"max_tilt_ms,omitempty"`
+	MaxTilts  int `json:"max_tilts,omitempty"`
+}
+
+const (
+	defaultGramsPerOz      = 28.0
+	defaultPourToleranceG  = 2.0
+	defaultPourStallMs     = 1500
+	defaultPourSettleMs    = 500
+	defaultPourMaxTiltMs   = 15000
+	defaultPourMaxTilts    = 8
+	pourScaleConfigSection = "pour_scale"
+)
+
+func (p *PourScale) validate(path string) error {
+	if p == nil {
+		return nil
+	}
+	path += "." + pourScaleConfigSection
+	if p.GramsPerOz < 0 {
+		return errors.New(path + ": grams_per_oz must be > 0 if set")
+	}
+	for ing, g := range p.GramsPerOzByIngredient {
+		if g <= 0 {
+			return fmt.Errorf("%s: grams_per_oz_by_ingredient[%q] must be > 0", path, ing)
+		}
+	}
+	if p.StopEarlyG < 0 {
+		return errors.New(path + ": stop_early_g must be >= 0")
+	}
+	if p.ToleranceG < 0 {
+		return errors.New(path + ": tolerance_g must be > 0 if set")
+	}
+	if p.StallMs < 0 || p.SettleMs < 0 || p.MaxTiltMs < 0 || p.MaxTilts < 0 {
+		return errors.New(path + ": stall_ms, settle_ms, max_tilt_ms and max_tilts must be > 0 if set")
+	}
+	return nil
+}
+
+func (p *PourScale) gramsPerOz(ingredient string) float64 {
+	if p != nil {
+		if g, ok := p.GramsPerOzByIngredient[ingredient]; ok {
+			return g
+		}
+		if p.GramsPerOz > 0 {
+			return p.GramsPerOz
+		}
+	}
+	return defaultGramsPerOz
+}
+
+func (p *PourScale) params() pourParams {
+	out := pourParams{
+		toleranceG: defaultPourToleranceG,
+		stall:      defaultPourStallMs * time.Millisecond,
+		settle:     defaultPourSettleMs * time.Millisecond,
+		maxTilt:    defaultPourMaxTiltMs * time.Millisecond,
+		maxTilts:   defaultPourMaxTilts,
+	}
+	if p == nil {
+		return out
+	}
+	out.stopEarlyG = p.StopEarlyG
+	if p.ToleranceG > 0 {
+		out.toleranceG = p.ToleranceG
+	}
+	if p.StallMs > 0 {
+		out.stall = time.Duration(p.StallMs) * time.Millisecond
+	}
+	if p.SettleMs > 0 {
+		out.settle = time.Duration(p.SettleMs) * time.Millisecond
+	}
+	if p.MaxTiltMs > 0 {
+		out.maxTilt = time.Duration(p.MaxTiltMs) * time.Millisecond
+	}
+	if p.MaxTilts > 0 {
+		out.maxTilts = p.MaxTilts
+	}
+	return out
+}
+
+func (c *Config) shakerScaleName() string {
+	if c == nil || c.PourScale == nil {
+		return ""
+	}
+	return c.PourScale.ShakerSensorName
+}
+
+// glassScaleName is the scale under glass's spot; a nil glass, or one naming no scale, uses the default.
+func (c *Config) glassScaleName(glass *Glass) string {
+	if glass != nil && glass.Scale != "" {
+		return glass.Scale
+	}
+	if c == nil || c.PourScale == nil {
+		return ""
+	}
+	return c.PourScale.GlassSensorName
+}
+
+// pourScaleNames lists every scale sensor the config names, sorted.
+func (c *Config) pourScaleNames() []string {
+	seen := map[string]bool{}
+	for _, name := range []string{c.shakerScaleName(), c.glassScaleName(nil)} {
+		if name != "" {
+			seen[name] = true
+		}
+	}
+	for _, g := range c.Glasses {
+		if g.Scale != "" {
+			seen[g.Scale] = true
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // ShakerCleaning is the v1 feature flag for rinsing the shaker on the cleaner
@@ -148,6 +290,9 @@ func (c *Config) Validate(path string) ([]string, []string, error) {
 	}
 	if _, err := parsePourDwells(c.PourDwellMsByPourerOz); err != nil {
 		return nil, nil, fmt.Errorf("%s: pour_dwell_ms_by_pourer_oz: %w", path, err)
+	}
+	if err := c.PourScale.validate(path); err != nil {
+		return nil, nil, err
 	}
 	if c.MaxPourOffsetMM < 0 {
 		return nil, nil, errors.New(path + ": max_pour_offset_mm must be > 0 if set")
@@ -243,6 +388,9 @@ func (c *Config) Validate(path string) ([]string, []string, error) {
 	}
 	if c.GlassFinderName != "" {
 		optional = append(optional, vision.Named(c.GlassFinderName).String())
+	}
+	for _, name := range c.pourScaleNames() {
+		optional = append(optional, sensor.Named(name).String())
 	}
 	return deps, optional, nil
 }

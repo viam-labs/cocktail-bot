@@ -16,6 +16,8 @@ type Glass struct {
 	Image        string  `json:"image,omitempty"`
 	PoseSwitcher string  `json:"pose_switcher"`
 	Obstacle     string  `json:"obstacle,omitempty"`
+	// Scale sensor under this glass's spot, for closed-loop direct pours (default pour_scale.glass_sensor_name).
+	Scale string `json:"scale,omitempty"`
 }
 
 // glassImages are the outlines the web app can draw.

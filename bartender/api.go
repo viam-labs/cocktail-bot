@@ -763,14 +763,20 @@ func (b *bartender) handlePourIntoShaker(ctx context.Context, raw any) (map[stri
 	}
 	defer done()
 	start := time.Now()
-	if err := b.pourIntoShaker(ctx, bottle, oz); err != nil {
+	out, err := b.pourIntoShaker(ctx, bottle, oz)
+	if err != nil {
 		return nil, err
 	}
-	return map[string]any{
+	resp := map[string]any{
 		"bottle":      bottle,
 		"oz":          oz,
+		"tilts":       out.tilts,
 		"duration_ms": time.Since(start).Milliseconds(),
-	}, nil
+	}
+	if out.measured {
+		resp["measured_oz"] = out.measuredOz
+	}
+	return resp, nil
 }
 
 func parsePourIntoShaker(raw any) (string, float64, error) {
@@ -1319,7 +1325,7 @@ func (b *bartender) handleMakeCocktail(_ context.Context, raw any) (map[string]a
 	if plan.glass != nil {
 		plan.servePhase = "Serving into the " + strings.ToLower(plan.glass.Name) + " glass"
 	}
-	if err := b.validateSteps(plan.steps); err != nil {
+	if err := b.validateSteps(plan); err != nil {
 		return nil, err
 	}
 	displayName := plan.title

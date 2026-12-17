@@ -2,6 +2,7 @@ package bartender
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	toggleswitch "go.viam.com/rdk/components/switch"
@@ -16,12 +17,12 @@ const (
 // pourIntoGlass pours straight from the bottle. With a glass it uses that glass's direct-pour poses;
 // without one, the first pose switcher that defines them.
 func (b *bartender) pourIntoGlass(ctx context.Context, ingredient string, oz float64, glass *Glass) error {
-	rp, err := b.resolvePour(ingredient, oz)
+	scale := b.glassScale(glass)
+	rp, err := b.resolvePour(ingredient, oz, scale != nil)
 	if err != nil {
 		return err
 	}
-	bottleSw, pours := rp.bottleSw, rp.pours
-	b.logger.CInfof(ctx, "pouring %v oz %s: %d tilt(s), %v dwell each", oz, ingredient, pours, rp.dwell)
+	bottleSw := rp.bottleSw
 
 	poses := map[string]*poseData{}
 	var glassSw toggleswitch.Switch
@@ -55,21 +56,29 @@ func (b *bartender) pourIntoGlass(ctx context.Context, ingredient string, oz flo
 
 	pourOpts := b.pourMoveOptions()
 	overGlass := b.withAllowedCollisions(nil, glassAllow)
-	for i := 0; i < pours; i++ {
-		if _, err := b.moveToResolvedPose(ctx, poses[posePourGlassTilt], posePourGlassTilt, overGlass, pourOpts); err != nil {
-			return fmt.Errorf("%s (pour %d/%d): %w", posePourGlassTilt, i+1, pours, err)
-		}
-		if err := sleepCtx(ctx, rp.dwell); err != nil {
-			return fmt.Errorf("direct pour dwell: %w", err)
-		}
-		if _, err := b.moveToResolvedPose(ctx, poses[posePourGlassApproach], posePourGlassApproach, overGlass, pourOpts); err != nil {
-			return fmt.Errorf("%s (pour %d/%d): %w", posePourGlassApproach, i+1, pours, err)
+	moveTo := func(poseName string) func(context.Context) error {
+		return func(ctx context.Context) error {
+			if _, err := b.moveToResolvedPose(ctx, poses[poseName], poseName, overGlass, pourOpts); err != nil {
+				return fmt.Errorf("%s: %w", poseName, err)
+			}
+			return nil
 		}
 	}
+	_, pourErr := b.pourHeldBottle(ctx, scale, rp, ingredient, oz, moveTo(posePourGlassTilt), moveTo(posePourGlassApproach))
+	if errors.Is(pourErr, errNoFlow) {
+		pourErr = fmt.Errorf("%w, or no glass is on the scale", pourErr)
+	}
+	if pourErr != nil && !isPourVerdict(pourErr) {
+		return pourErr
+	}
 
+	// A short pour leaves the arm fine, so the bottle goes back before the drink fails.
 	if _, err := b.moveToResolvedPose(ctx, poses[posePourGlassRecover], posePourGlassRecover, overGlass, pourOpts); err != nil {
-		return fmt.Errorf("%s: %w", posePourGlassRecover, err)
+		return errors.Join(pourErr, fmt.Errorf("%s: %w", posePourGlassRecover, err))
 	}
 
-	return b.returnBottle(ctx, bottleSw, trip)
+	if err := b.returnBottle(ctx, bottleSw, trip); err != nil {
+		return errors.Join(pourErr, err)
+	}
+	return pourErr
 }
