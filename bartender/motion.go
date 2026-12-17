@@ -388,6 +388,7 @@ type seqMove struct {
 	pd          *poseData
 	constraints *motionplan.Constraints
 	opts        *arm.MoveOptions
+	held        bool
 }
 
 // poseSwitchMove is moveArmToPoseOnSwitch's build-only half: it fetches the pose
@@ -435,6 +436,74 @@ func (b *bartender) linearSwitchMove(ctx context.Context, sw toggleswitch.Switch
 	}, nil
 }
 
+func (b *bartender) carryHeldSwitchMove(ctx context.Context, sw toggleswitch.Switch, poseName string, allowed []AllowedCollision, opts *arm.MoveOptions) (seqMove, error) {
+	pd, err := fetchPose(ctx, sw, poseName)
+	if err != nil {
+		return seqMove{}, err
+	}
+	if opts == nil {
+		opts = moveOptionsFromCfg(pd.velDegsPerSec, pd.accDegsPerSec2)
+	}
+	return seqMove{
+		label:       sw.Name().ShortName() + ":" + poseName + ":carry",
+		pd:          pd,
+		constraints: b.withAllowedCollisions(nil, allowed),
+		opts:        opts,
+		held:        true,
+	}, nil
+}
+
+func (b *bartender) carryHeldLevelSwitchMove(ctx context.Context, sw toggleswitch.Switch, poseName string, allowed []AllowedCollision, opts *arm.MoveOptions) (seqMove, error) {
+	pd, err := fetchPose(ctx, sw, poseName)
+	if err != nil {
+		return seqMove{}, err
+	}
+	if opts == nil {
+		opts = moveOptionsFromCfg(pd.velDegsPerSec, pd.accDegsPerSec2)
+	}
+	constraints := &motionplan.Constraints{
+		OrientationConstraint: []motionplan.OrientationConstraint{
+			{OrientationToleranceDegs: pd.noSpillToleranceDegs(), IgnoreTheta: true},
+		},
+	}
+	return seqMove{
+		label:       sw.Name().ShortName() + ":" + poseName + ":carry",
+		pd:          pd,
+		constraints: b.withAllowedCollisions(constraints, allowed),
+		opts:        opts,
+		held:        true,
+	}, nil
+}
+
+func (b *bartender) linearCarrySwitchMove(ctx context.Context, sw toggleswitch.Switch, poseName string, allowed []AllowedCollision, opts *arm.MoveOptions) (seqMove, error) {
+	pd, err := fetchPose(ctx, sw, poseName)
+	if err != nil {
+		return seqMove{}, err
+	}
+	if pd, err = b.cartesianPose(ctx, pd); err != nil {
+		return seqMove{}, err
+	}
+	if opts == nil {
+		opts = moveOptionsFromCfg(pd.velDegsPerSec, pd.accDegsPerSec2)
+	}
+	constraints := &motionplan.Constraints{
+		LinearConstraint: []motionplan.LinearConstraint{{
+			LineToleranceMm:          pd.linearLineToleranceMm(),
+			OrientationToleranceDegs: pd.linearOrientationToleranceDegs(),
+		}},
+		OrientationConstraint: []motionplan.OrientationConstraint{
+			{OrientationToleranceDegs: pd.noSpillToleranceDegs(), IgnoreTheta: true},
+		},
+	}
+	return seqMove{
+		label:       sw.Name().ShortName() + ":" + poseName + ":linear-carry",
+		pd:          pd,
+		constraints: b.withAllowedCollisions(constraints, allowed),
+		opts:        opts,
+		held:        true,
+	}, nil
+}
+
 // planPoseSequence plans N moves together with PlanMotionSequence's
 // backtracking, so a bad IK branch in an early move gets revisited when a
 // later move can't plan from it. Mirrors beanjamin/coffee/chunk.go.
@@ -445,9 +514,15 @@ func (b *bartender) planPoseSequence(ctx context.Context, seqLabel string, moves
 	}
 	reqs := make([]*armplanning.PlanRequest, len(moves))
 	for i, mv := range moves {
-		req, err := b.buildPoseRequest(fs, fsInputs, mv.pd, mv.constraints)
-		if err != nil {
-			return nil, fmt.Errorf("build %s: %w", mv.label, err)
+		var req *armplanning.PlanRequest
+		var berr error
+		if mv.held && b.heldGeomFrame != nil {
+			req, berr = b.buildHeldRequest(fs, fsInputs, mv.pd, mv.constraints)
+		} else {
+			req, berr = b.buildPoseRequest(fs, fsInputs, mv.pd, mv.constraints)
+		}
+		if berr != nil {
+			return nil, fmt.Errorf("build %s: %w", mv.label, berr)
 		}
 		reqs[i] = req
 	}
@@ -494,6 +569,44 @@ func (b *bartender) buildPoseRequest(fs *referenceframe.FrameSystem, fsInputs re
 	}
 	goal := armplanning.NewPlanState(
 		referenceframe.FrameSystemPoses{componentName: worldTF.(*referenceframe.PoseInFrame)},
+		nil,
+	)
+	return &armplanning.PlanRequest{
+		FrameSystem: fs,
+		StartState:  armplanning.NewPlanState(nil, fsInputs),
+		Goals:       []*armplanning.PlanState{goal},
+		Constraints: constraints,
+	}, nil
+}
+
+// buildHeldRequest is moveHeldToResolvedPose's request-build half, factored out
+// for planPoseSequence. Caller guarantees b.heldGeomFrame != nil.
+func (b *bartender) buildHeldRequest(fs *referenceframe.FrameSystem, fsInputs referenceframe.FrameSystemInputs, pd *poseData, constraints *motionplan.Constraints) (*armplanning.PlanRequest, error) {
+	if poseAllowed := b.poseAllowedCollisions(pd); len(poseAllowed) > 0 {
+		constraints = b.withAllowedCollisions(constraints, poseAllowed)
+	}
+	if heldAllowed := b.armAndGripperVsHeldAllowed(); len(heldAllowed) > 0 {
+		constraints = b.withAllowedCollisions(constraints, heldAllowed)
+	}
+	linearInputs := fsInputs.ToLinearInputs()
+	destTF, err := fs.Transform(linearInputs, referenceframe.NewPoseInFrame(pd.refFrame, pd.pose), referenceframe.World)
+	if err != nil {
+		return nil, fmt.Errorf("transform carry destination to world: %w", err)
+	}
+	destPose := destTF.(*referenceframe.PoseInFrame).Pose()
+	destComponent := pd.componentName
+	if destComponent == "" {
+		destComponent = b.cfg.ArmName
+	}
+	offTF, err := fs.Transform(linearInputs, referenceframe.NewPoseInFrame(heldObjectFrameName, spatialmath.NewZeroPose()), destComponent)
+	if err != nil {
+		return nil, fmt.Errorf("transform %q into %q: %w", heldObjectFrameName, destComponent, err)
+	}
+	heldGoalPose := spatialmath.Compose(destPose, offTF.(*referenceframe.PoseInFrame).Pose())
+	goal := armplanning.NewPlanState(
+		referenceframe.FrameSystemPoses{
+			heldObjectFrameName: referenceframe.NewPoseInFrame(referenceframe.World, heldGoalPose),
+		},
 		nil,
 	)
 	return &armplanning.PlanRequest{
