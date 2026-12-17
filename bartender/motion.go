@@ -230,6 +230,15 @@ func (b *bartender) inputsWithFridgeDoorAt(ctx context.Context, doorDegs float64
 			}
 		}
 	}
+	if b.arm2HeldGeomFrame != nil {
+		arm2Parent := fs.Frame(b.cfg.Arm2GripperName)
+		if arm2Parent == nil {
+			return nil, nil, fmt.Errorf("attach %q: no %q frame in frame system", b.arm2HeldGeomFrame.Name(), b.cfg.Arm2GripperName)
+		}
+		if err := fs.AddFrame(b.arm2HeldGeomFrame, arm2Parent); err != nil {
+			return nil, nil, fmt.Errorf("attach %q to %q: %w", b.arm2HeldGeomFrame.Name(), arm2Parent.Name(), err)
+		}
+	}
 	if b.parkedGeomFrame != nil {
 		if err := fs.AddFrame(b.parkedGeomFrame, fs.World()); err != nil {
 			return nil, nil, fmt.Errorf("attach parked geometry frame to world: %w", err)

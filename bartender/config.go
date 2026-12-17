@@ -19,6 +19,13 @@ type Config struct {
 	// its real joint positions are seeded into planning, but no motion is ever issued to it.
 	// Reserved for the upcoming linked two-arm moves.
 	Arm2Name string `json:"arm2_name,omitempty"`
+	// Gripper mounted on arm-2. Required when arm2_held_strainer_geometry is set so the strainer
+	// obstacle has a frame to hang off.
+	Arm2GripperName string `json:"arm2_gripper_name,omitempty"`
+	// Geometry of the strainer rigidly held on arm-2's gripper. When set, attached to arm2_gripper_name
+	// at service init so the planner avoids it on every move. Short-term the strainer is always held;
+	// a later pickup/place path will swap in attach/detach calls.
+	Arm2HeldStrainerGeometry *HeldObjectGeometry `json:"arm2_held_strainer_geometry,omitempty"`
 	// Switcher holding the poses the strainer-holding arm-2 moves through for the strainer-during-pour feature
 	// (pour-strainer-home, pour-strainer-over-shaker, pour-strainer-on-shaker). component_name must be arm2_name.
 	// When set together with arm2_name and shaker_strainer_offset, serveFromShakerAt caps the shaker with the
@@ -178,6 +185,17 @@ func (c *Config) Validate(path string) ([]string, []string, error) {
 	if err := c.HeldStirrerGeometry.Validate(path + ".held_stirrer_geometry"); err != nil {
 		return nil, nil, err
 	}
+	if err := c.Arm2HeldStrainerGeometry.Validate(path + ".arm2_held_strainer_geometry"); err != nil {
+		return nil, nil, err
+	}
+	if c.Arm2HeldStrainerGeometry != nil {
+		if c.Arm2Name == "" {
+			return nil, nil, errors.New(path + ": arm2_held_strainer_geometry requires arm2_name")
+		}
+		if c.Arm2GripperName == "" {
+			return nil, nil, errors.New(path + ": arm2_held_strainer_geometry requires arm2_gripper_name")
+		}
+	}
 	if c.PourVelDegsPerSec < 0 {
 		return nil, nil, errors.New(path + ": pour_vel_degs_per_sec must be > 0 if set")
 	}
@@ -264,6 +282,9 @@ func (c *Config) Validate(path string) ([]string, []string, error) {
 	}
 	if c.Arm2Name != "" {
 		deps = append(deps, arm.Named(c.Arm2Name).String())
+	}
+	if c.Arm2GripperName != "" {
+		deps = append(deps, gripper.Named(c.Arm2GripperName).String())
 	}
 	for _, name := range c.PoseSwitcherNames {
 		if name == "" {

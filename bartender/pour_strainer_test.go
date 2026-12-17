@@ -92,6 +92,50 @@ func TestPourStrainerEnabled(t *testing.T) {
 	}
 }
 
+func TestConfigValidateArm2HeldStrainer(t *testing.T) {
+	validGeom := &HeldObjectGeometry{Type: "cylinder", RadiusMM: 20, LengthMM: 80, ZOffsetMM: 10}
+	base := func(mut func(*Config)) *Config {
+		c := &Config{
+			ArmName:           "arm",
+			GripperName:       "gripper",
+			PoseSwitcherNames: []string{"serving-glass-center"},
+			Arm2Name:          "arm-2",
+			Arm2GripperName:   "gripper-2",
+		}
+		if mut != nil {
+			mut(c)
+		}
+		return c
+	}
+	cases := []struct {
+		name     string
+		mut      func(*Config)
+		errMatch string
+	}{
+		{"geometry unset: ok", nil, ""},
+		{"geometry set with both deps: ok", func(c *Config) { c.Arm2HeldStrainerGeometry = validGeom }, ""},
+		{"geometry set without arm2_name", func(c *Config) {
+			c.Arm2Name = ""
+			c.Arm2HeldStrainerGeometry = validGeom
+		}, "requires arm2_name"},
+		{"geometry set without arm2_gripper_name", func(c *Config) {
+			c.Arm2GripperName = ""
+			c.Arm2HeldStrainerGeometry = validGeom
+		}, "requires arm2_gripper_name"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := base(tc.mut).Validate("svc")
+			if tc.errMatch == "" {
+				test.That(t, err, test.ShouldBeNil)
+				return
+			}
+			test.That(t, err, test.ShouldNotBeNil)
+			test.That(t, err.Error(), test.ShouldContainSubstring, tc.errMatch)
+		})
+	}
+}
+
 func TestStrainerOffsetTolerances(t *testing.T) {
 	zero := &StrainerOffset{}
 	test.That(t, zero.positionToleranceMM(), test.ShouldEqual, defaultStrainerPositionToleranceMM)

@@ -31,6 +31,7 @@ func (g *HeldObjectGeometry) Validate(path string) error {
 }
 
 const heldObjectFrameName = "held-object"
+const arm2HeldObjectFrameName = "arm2-held-object"
 const parkedObjectFrameName = "parked-object"
 
 const gripPointFrameName = "grip-point"
@@ -89,6 +90,35 @@ func (b *bartender) attachHeld(ctx context.Context, g *HeldObjectGeometry) error
 func (b *bartender) detachHeld() {
 	b.heldGeomFrame = nil
 	b.heldStrainerFrame = nil
+}
+
+// attachArm2HeldStrainer hangs the configured strainer geometry off arm-2's gripper
+// as a static capsule so the planner sees it on every move. No orientation
+// correction: the strainer has no no-spill constraint, and the capsule is
+// radially symmetric about the flange axis.
+func (b *bartender) attachArm2HeldStrainer(ctx context.Context) error {
+	g := b.cfg.Arm2HeldStrainerGeometry
+	if g == nil {
+		return nil
+	}
+	if b.arm2HeldGeomFrame != nil {
+		return errors.New("attachArm2HeldStrainer: already attached; detach first")
+	}
+	localPose := spatialmath.NewPose(r3.Vector{X: 0, Y: 0, Z: -g.ZOffsetMM}, &spatialmath.OrientationVectorDegrees{OZ: 1})
+	geom, err := spatialmath.NewCapsule(localPose, g.RadiusMM, g.LengthMM, arm2HeldObjectFrameName)
+	if err != nil {
+		return fmt.Errorf("build arm2-held geometry: %w", err)
+	}
+	frame, err := referenceframe.NewStaticFrameWithGeometry(arm2HeldObjectFrameName, spatialmath.NewZeroPose(), geom)
+	if err != nil {
+		return err
+	}
+	b.arm2HeldGeomFrame = frame
+	return nil
+}
+
+func (b *bartender) detachArm2HeldStrainer() {
+	b.arm2HeldGeomFrame = nil
 }
 
 // attachParked models the parked bottle as standing upright on the table at

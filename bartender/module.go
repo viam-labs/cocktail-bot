@@ -40,11 +40,13 @@ type bartender struct {
 	arm           arm.Arm
 	arm2          arm.Arm
 	gripper       gripper.Gripper
+	arm2Gripper   gripper.Gripper
 	fsSvc         framesystem.Service
 	poseSwitches  []toggleswitch.Switch
 	heldGeomFrame referenceframe.Frame
 	// The hand strainer while it rides on the held shaker, between strainer-seat on the way out and back.
 	heldStrainerFrame referenceframe.Frame
+	arm2HeldGeomFrame referenceframe.Frame
 	parkedGeomFrame   referenceframe.Frame
 	// Glass obstacle at the serving station; the other glass obstacles are left out of planning.
 	stationObstacle string
@@ -135,6 +137,14 @@ func newBartender(ctx context.Context, deps resource.Dependencies, conf resource
 		}
 	}
 
+	var arm2GripperComp gripper.Gripper
+	if cfg.Arm2GripperName != "" {
+		arm2GripperComp, err = gripper.FromProvider(deps, cfg.Arm2GripperName)
+		if err != nil {
+			return nil, fmt.Errorf("arm2 gripper %q: %w", cfg.Arm2GripperName, err)
+		}
+	}
+
 	gripperComp, err := gripper.FromProvider(deps, cfg.GripperName)
 	if err != nil {
 		return nil, fmt.Errorf("gripper %q: %w", cfg.GripperName, err)
@@ -161,6 +171,7 @@ func newBartender(ctx context.Context, deps resource.Dependencies, conf resource
 		arm:          armComp,
 		arm2:         arm2Comp,
 		gripper:      gripperComp,
+		arm2Gripper:  arm2GripperComp,
 		fsSvc:        fsSvc,
 		poseSwitches: poseSwitches,
 		filesaver:    filesaver.New(cfg.SaveMotionRequestsDir, logger),
@@ -230,6 +241,12 @@ func newBartender(ctx context.Context, deps resource.Dependencies, conf resource
 		}
 	} else {
 		logger.Warn("data_dir not set and VIAM_MODULE_DATA unset; recipes and inventory DoCommands unavailable, and the order queue is kept in memory only")
+	}
+
+	if cfg.Arm2HeldStrainerGeometry != nil {
+		if err := b.attachArm2HeldStrainer(ctx); err != nil {
+			return nil, fmt.Errorf("attach arm2 held strainer: %w", err)
+		}
 	}
 
 	go b.processQueue()
