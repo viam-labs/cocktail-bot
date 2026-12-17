@@ -69,8 +69,6 @@ type Config struct {
 	StrainerMountObstacle string `json:"strainer_mount_obstacle,omitempty"`
 	// Arm, gripper, shaker and strainer may enter the shield only on the strainer-* moves.
 	StrainerMountShieldObstacle string `json:"strainer_mount_shield_obstacle,omitempty"`
-	// The attachment clamped to the shaker's rim, as it stands at shaker-home. It rides with the shaker.
-	ShakerAttachmentObstacle string `json:"shaker_attachment_obstacle,omitempty"`
 	// Incoming webhook URL for order outcome alerts; empty disables.
 	SlackWebhookURL string `json:"slack_webhook_url,omitempty"`
 	// Viam machine id; when set, failure alerts include a deep-link to app.viam.com machine logs.
