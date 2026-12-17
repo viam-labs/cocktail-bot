@@ -7,9 +7,11 @@ import (
 	"math"
 	"time"
 
-	"github.com/golang/geo/r3"
+	"go.viam.com/rdk/components/arm"
 	"go.viam.com/rdk/motionplan"
+	"go.viam.com/rdk/motionplan/armplanning"
 	"go.viam.com/rdk/motionplan/multiarm"
+	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/spatialmath"
 )
 
@@ -24,21 +26,42 @@ func (b *bartender) syncedPourTilt(ctx context.Context, approach, preTilt, tilt 
 	if b.arm2 == nil {
 		return errors.New("synced pour tilt: arm2 is not configured")
 	}
-	offset := b.cfg.ShakerStrainerOffset
-	if offset == nil {
+	if b.cfg.ShakerStrainerOffset == nil {
 		return errors.New("synced pour tilt: shaker_strainer_offset is required")
 	}
 
-	link := motionplan.RelativePoseConstraint{
-		FrameA: b.cfg.ArmName,
-		FrameB: b.cfg.Arm2Name,
-		Offset: spatialmath.NewPose(
-			r3.Vector{X: offset.XMM, Y: offset.YMM, Z: offset.ZMM},
-			&spatialmath.OrientationVectorDegrees{OX: offset.OX, OY: offset.OY, OZ: offset.OZ, Theta: offset.ThetaDeg},
-		),
-		PositionToleranceMM:      offset.positionToleranceMM(),
-		OrientationToleranceDegs: offset.orientationToleranceDegs(),
+	fs, fsInputs, err := b.currentInputs(ctx)
+	if err != nil {
+		return fmt.Errorf("frame system for synced tilt: %w", err)
 	}
+	linearInputs := fsInputs.ToLinearInputs()
+
+	// Compute the actual arm-2-in-arm-1 offset from the live joint positions. The
+	// strainer is physically on the shaker at entry (the docstring guarantees this
+	// via strainerArmCapShaker), so this is the real constraint we want to hold
+	// through the tilt. The config's shaker_strainer_offset is only a sanity
+	// tolerance now — the measurement conditions it was captured under (arm-1 at
+	// some one-off carry-hover) don't match arm-1's actual approach pose for the
+	// glass being poured into.
+	liveOffset, err := liveRelativePose(fs, linearInputs, b.cfg.ArmName, b.cfg.Arm2Name)
+	if err != nil {
+		return fmt.Errorf("measure live arm2-in-arm1 offset: %w", err)
+	}
+	link := motionplan.RelativePoseConstraint{
+		FrameA:                   b.cfg.ArmName,
+		FrameB:                   b.cfg.Arm2Name,
+		Offset:                   liveOffset,
+		PositionToleranceMM:      b.cfg.ShakerStrainerOffset.positionToleranceMM(),
+		OrientationToleranceDegs: b.cfg.ShakerStrainerOffset.orientationToleranceDegs(),
+	}
+	// Sanity check the start state and surface the real error ourselves.
+	// PlanMotionSequence hides the start-state-check error behind a generic
+	// "Failed to solve the first plan" message, so catching it here first saves
+	// a debug cycle.
+	if cerr := link.CheckAt(fs, linearInputs); cerr != nil {
+		return fmt.Errorf("start-state link check (should be identity since we just measured it): %w", cerr)
+	}
+
 	withLink := func(c *motionplan.Constraints) *motionplan.Constraints {
 		out := b.withAllowedCollisions(c, b.strainerOnShakerAllowed())
 		if out == nil {
@@ -48,41 +71,39 @@ func (b *bartender) syncedPourTilt(ctx context.Context, approach, preTilt, tilt 
 		return out
 	}
 
-	// One sequence covers tilt-up and untilt so the planner can backtrack across them if a bad
-	// IK branch on the tilt would block the untilt. Dwell happens between separate Move calls.
-	moves := make([]seqMove, 0, 3)
+	stages := make([]*poseData, 0, 3)
+	labels := make([]string, 0, 3)
 	if preTilt != nil {
-		moves = append(moves, seqMove{
-			label:       overGlassLabel + ":" + poseServePreTilt,
-			pd:          preTilt,
-			constraints: withLink(overGlass),
-			opts:        moveOptionsFromCfg(preTilt.velDegsPerSec, preTilt.accDegsPerSec2),
-		})
+		stages = append(stages, preTilt)
+		labels = append(labels, overGlassLabel+":"+poseServePreTilt)
 	}
-	moves = append(moves,
-		seqMove{
-			label:       overGlassLabel + ":" + poseServeTilt,
-			pd:          tilt,
-			constraints: withLink(overGlass),
-			opts:        moveOptionsFromCfg(tilt.velDegsPerSec, tilt.accDegsPerSec2),
-		},
-		seqMove{
-			label:       overGlassLabel + ":" + poseServeApproach + ":untilt",
-			pd:          approach,
-			constraints: withLink(overGlass),
-			opts:        moveOptionsFromCfg(approach.velDegsPerSec, approach.accDegsPerSec2),
-		},
-	)
+	stages = append(stages, tilt, approach)
+	labels = append(labels, overGlassLabel+":"+poseServeTilt, overGlassLabel+":"+poseServeApproach+":untilt")
 
-	plans, err := b.planPoseSequence(ctx, overGlassLabel+":synced-tilt", moves)
+	reqs := make([]*armplanning.PlanRequest, len(stages))
+	opts := make([]*arm.MoveOptions, len(stages))
+	for i, pd := range stages {
+		req, err := b.buildSyncedTiltRequest(fs, fsInputs, pd, withLink(overGlass), link)
+		if err != nil {
+			return fmt.Errorf("build %s: %w", labels[i], err)
+		}
+		reqs[i] = req
+		opts[i] = moveOptionsFromCfg(pd.velDegsPerSec, pd.accDegsPerSec2)
+	}
+
+	start := time.Now()
+	plans, _, err := armplanning.PlanMotionSequence(ctx, b.logger, reqs, &armplanning.SequenceOptions{BacktrackBranchFactor: 5})
+	for i, req := range reqs {
+		var p motionplan.Plan
+		if i < len(plans) {
+			p = plans[i]
+		}
+		b.savePlan(ctx, req, p, labels[i])
+	}
 	if err != nil {
 		return fmt.Errorf("plan synced tilt: %w", err)
 	}
-
-	fs, _, err := b.currentInputs(ctx)
-	if err != nil {
-		return fmt.Errorf("frame system for synced tilt: %w", err)
-	}
+	b.logger.Infof("planned synced tilt (%d moves) in %s", len(plans), time.Since(start).Round(time.Millisecond))
 
 	members := []multiarm.Member{
 		{Arm: b.arm, Name: b.cfg.ArmName},
@@ -111,6 +132,66 @@ func (b *bartender) syncedPourTilt(ctx context.Context, approach, preTilt, tilt 
 		return fmt.Errorf("multiarm untilt: %w", err)
 	}
 	return nil
+}
+
+// buildSyncedTiltRequest mirrors buildHeldRequest's held-object goal for arm-1 and
+// adds arm-2's world-frame goal computed from arm-1's goal composed with the link
+// offset. RelativePoseConstraint needs goals for both linked frames or
+// PlanMotionSequence rejects the start state and returns a generic error.
+func (b *bartender) buildSyncedTiltRequest(fs *referenceframe.FrameSystem, fsInputs referenceframe.FrameSystemInputs, pd *poseData, constraints *motionplan.Constraints, link motionplan.RelativePoseConstraint) (*armplanning.PlanRequest, error) {
+	if b.heldGeomFrame == nil {
+		return nil, errors.New("buildSyncedTiltRequest: arm-1 must be holding the shaker")
+	}
+	if poseAllowed := b.poseAllowedCollisions(pd); len(poseAllowed) > 0 {
+		constraints = b.withAllowedCollisions(constraints, poseAllowed)
+	}
+	if heldAllowed := b.armAndGripperVsHeldAllowed(); len(heldAllowed) > 0 {
+		constraints = b.withAllowedCollisions(constraints, heldAllowed)
+	}
+	linearInputs := fsInputs.ToLinearInputs()
+	destTF, err := fs.Transform(linearInputs, referenceframe.NewPoseInFrame(pd.refFrame, pd.pose), referenceframe.World)
+	if err != nil {
+		return nil, fmt.Errorf("transform goal to world: %w", err)
+	}
+	arm1WorldGoal := destTF.(*referenceframe.PoseInFrame).Pose()
+
+	destComponent := pd.componentName
+	if destComponent == "" {
+		destComponent = b.cfg.ArmName
+	}
+	offTF, err := fs.Transform(linearInputs, referenceframe.NewPoseInFrame(heldObjectFrameName, spatialmath.NewZeroPose()), destComponent)
+	if err != nil {
+		return nil, fmt.Errorf("transform %q into %q: %w", heldObjectFrameName, destComponent, err)
+	}
+	heldGoalPose := spatialmath.Compose(arm1WorldGoal, offTF.(*referenceframe.PoseInFrame).Pose())
+	arm2WorldGoal := spatialmath.Compose(arm1WorldGoal, link.Offset)
+
+	goal := armplanning.NewPlanState(
+		referenceframe.FrameSystemPoses{
+			heldObjectFrameName: referenceframe.NewPoseInFrame(referenceframe.World, heldGoalPose),
+			b.cfg.Arm2Name:      referenceframe.NewPoseInFrame(referenceframe.World, arm2WorldGoal),
+		},
+		nil,
+	)
+	return &armplanning.PlanRequest{
+		FrameSystem: fs,
+		StartState:  armplanning.NewPlanState(nil, fsInputs),
+		Goals:       []*armplanning.PlanState{goal},
+		Constraints: constraints,
+	}, nil
+}
+
+// liveRelativePose returns the current world-frame pose of arm2Name expressed in arm1Name's frame.
+func liveRelativePose(fs *referenceframe.FrameSystem, linearInputs *referenceframe.LinearInputs, arm1Name, arm2Name string) (spatialmath.Pose, error) {
+	a1, err := fs.Transform(linearInputs, referenceframe.NewZeroPoseInFrame(arm1Name), referenceframe.World)
+	if err != nil {
+		return nil, fmt.Errorf("transform %q to world: %w", arm1Name, err)
+	}
+	a2, err := fs.Transform(linearInputs, referenceframe.NewZeroPoseInFrame(arm2Name), referenceframe.World)
+	if err != nil {
+		return nil, fmt.Errorf("transform %q to world: %w", arm2Name, err)
+	}
+	return spatialmath.PoseBetween(a1.(*referenceframe.PoseInFrame).Pose(), a2.(*referenceframe.PoseInFrame).Pose()), nil
 }
 
 func degsPerSecToRad(degs float64) float64 {
