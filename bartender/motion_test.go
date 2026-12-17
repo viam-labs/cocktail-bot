@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"strings"
 	"testing"
 	"time"
 
@@ -67,10 +66,10 @@ func TestArmAndGripperVsHeldAllowedKeepsLowerArmChecked(t *testing.T) {
 		test.That(t, a.Frame2, test.ShouldEqual, heldObjectFrameName)
 		allowed[a.Frame1] = true
 	}
-	for _, f := range []string{"claws-middle", "gripper-1:claws", "gripper-1:case-gripper", "arm-1:link6"} {
+	for _, f := range []string{"claws-middle", "gripper-1:claws", "gripper-1:case-gripper", "arm-1:link_6"} {
 		test.That(t, allowed[f], test.ShouldBeTrue)
 	}
-	for _, suffix := range []string{"link_base", "link1", "link2", "link3", "link4", "link5"} {
+	for _, suffix := range []string{"link_base", "link_1", "link_2", "link_3", "link_4", "link_5"} {
 		test.That(t, allowed["arm-1:"+suffix], test.ShouldBeFalse)
 	}
 }
@@ -464,13 +463,13 @@ func carryHeldShakerToJointPose(t *testing.T, parts []*referenceframe.FrameSyste
 	}
 }
 
-// xarm850FrameSystem is the bartender's xArm850, with link_6 renamed link6 as in the URDF the machine loads,
+// xarm850FrameSystem is the bartender's xArm850 kinematic, matching the fork the machine loads,
 // and a gripper whose grip point sits 235 mm out from the flange like the machine's.
 func xarm850FrameSystem(t *testing.T) []*referenceframe.FrameSystemPart {
 	t.Helper()
 	raw, err := os.ReadFile("testdata/xarm850_kinematics.json")
 	test.That(t, err, test.ShouldBeNil)
-	armModel, err := referenceframe.UnmarshalModelJSON([]byte(strings.ReplaceAll(string(raw), "link_6", "link6")), "arm")
+	armModel, err := referenceframe.UnmarshalModelJSON(raw, "arm")
 	test.That(t, err, test.ShouldBeNil)
 	gripperModel, err := referenceframe.UnmarshalModelJSON([]byte(`{"name": "gripper", "links": [
 		{"id": "case-gripper", "parent": "world", "geometry": {"type": "box", "x": 60, "y": 60, "z": 60, "translation": {"x": 0, "y": 0, "z": 30}}},
