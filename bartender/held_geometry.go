@@ -12,8 +12,11 @@ import (
 
 type HeldObjectGeometry struct {
 	Type      string  `json:"type"`
-	RadiusMM  float64 `json:"radius_mm"`
-	LengthMM  float64 `json:"length_mm"`
+	RadiusMM  float64 `json:"radius_mm,omitempty"`
+	LengthMM  float64 `json:"length_mm,omitempty"`
+	XMM       float64 `json:"x_mm,omitempty"`
+	YMM       float64 `json:"y_mm,omitempty"`
+	ZMM       float64 `json:"z_mm,omitempty"`
 	ZOffsetMM float64 `json:"z_offset_mm"`
 }
 
@@ -21,13 +24,23 @@ func (g *HeldObjectGeometry) Validate(path string) error {
 	if g == nil {
 		return nil
 	}
-	if g.Type != "cylinder" {
-		return fmt.Errorf("%s.type must be \"cylinder\" (only cylinder supported now), got %q", path, g.Type)
-	}
-	if g.RadiusMM <= 0 || g.LengthMM <= 0 {
-		return fmt.Errorf("%s.radius_mm and length_mm must be > 0", path)
+	switch g.Type {
+	case "cylinder":
+		if g.RadiusMM <= 0 || g.LengthMM <= 0 {
+			return fmt.Errorf("%s.radius_mm and length_mm must be > 0 for a cylinder", path)
+		}
+	case "box":
+		if g.XMM <= 0 || g.YMM <= 0 || g.ZMM <= 0 {
+			return fmt.Errorf("%s.x_mm, y_mm and z_mm must be > 0 for a box", path)
+		}
+	default:
+		return fmt.Errorf("%s.type must be \"cylinder\" or \"box\", got %q", path, g.Type)
 	}
 	return nil
+}
+
+func (g *HeldObjectGeometry) isBox() bool {
+	return g != nil && g.Type == "box"
 }
 
 const heldObjectFrameName = "held-object"
@@ -92,10 +105,11 @@ func (b *bartender) detachHeld() {
 	b.heldStrainerFrame = nil
 }
 
-// attachArm2HeldStrainer hangs the configured strainer geometry off arm-2's gripper
-// as a static capsule so the planner sees it on every move. No orientation
-// correction: the strainer has no no-spill constraint, and the capsule is
-// radially symmetric about the flange axis.
+// attachArm2HeldStrainer hangs the configured strainer geometry off arm-2's
+// gripper as a static shape so the planner sees it on every move. Supports a
+// cylinder (capsule) or a box; the strainer in use is a flat paddle, which
+// needs a box since a capsule big enough to cover the paddle corners also
+// blocks a lot of arm-1 clearance.
 func (b *bartender) attachArm2HeldStrainer(ctx context.Context) error {
 	g := b.cfg.Arm2HeldStrainerGeometry
 	if g == nil {
@@ -105,7 +119,13 @@ func (b *bartender) attachArm2HeldStrainer(ctx context.Context) error {
 		return errors.New("attachArm2HeldStrainer: already attached; detach first")
 	}
 	localPose := spatialmath.NewPose(r3.Vector{X: 0, Y: 0, Z: -g.ZOffsetMM}, &spatialmath.OrientationVectorDegrees{OZ: 1})
-	geom, err := spatialmath.NewCapsule(localPose, g.RadiusMM, g.LengthMM, arm2HeldObjectFrameName)
+	var geom spatialmath.Geometry
+	var err error
+	if g.isBox() {
+		geom, err = spatialmath.NewBox(localPose, r3.Vector{X: g.XMM, Y: g.YMM, Z: g.ZMM}, arm2HeldObjectFrameName)
+	} else {
+		geom, err = spatialmath.NewCapsule(localPose, g.RadiusMM, g.LengthMM, arm2HeldObjectFrameName)
+	}
 	if err != nil {
 		return fmt.Errorf("build arm2-held geometry: %w", err)
 	}

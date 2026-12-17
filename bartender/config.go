@@ -196,6 +196,21 @@ func (c *Config) Validate(path string) ([]string, []string, error) {
 			return nil, nil, errors.New(path + ": arm2_held_strainer_geometry requires arm2_gripper_name")
 		}
 	}
+	// Box geometry is only allowed on arm-2's strainer. Arm-1's held objects rely on the capsule's
+	// radial symmetry for the no-spill orientation constraint.
+	for _, nmg := range []struct {
+		name string
+		g    *HeldObjectGeometry
+	}{
+		{"held_bottle_geometry", c.HeldBottleGeometry},
+		{"parked_bottle_geometry", c.ParkedBottleGeometry},
+		{"held_shaker_geometry", c.HeldShakerGeometry},
+		{"held_stirrer_geometry", c.HeldStirrerGeometry},
+	} {
+		if nmg.g.isBox() {
+			return nil, nil, fmt.Errorf("%s.%s: box geometry is only supported for arm2_held_strainer_geometry", path, nmg.name)
+		}
+	}
 	if c.PourVelDegsPerSec < 0 {
 		return nil, nil, errors.New(path + ": pour_vel_degs_per_sec must be > 0 if set")
 	}
@@ -248,6 +263,9 @@ func (c *Config) Validate(path string) ([]string, []string, error) {
 	if sc := c.ShakerCleaning; sc != nil {
 		if err := sc.HeldShakerGeometry.Validate(path + ".shaker_cleaning.held_shaker_geometry"); err != nil {
 			return nil, nil, err
+		}
+		if sc.HeldShakerGeometry.isBox() {
+			return nil, nil, fmt.Errorf("%s.shaker_cleaning.held_shaker_geometry: box geometry is only supported for arm2_held_strainer_geometry", path)
 		}
 	}
 	if sc := c.ShakerCleaning; sc.enabled() {
