@@ -815,15 +815,15 @@ func (b *bartender) heldVsObstacleAllowed(obstacle string) []AllowedCollision {
 }
 
 // armLinkFrames enumerates every arm sub-frame that counts as the arm itself
-// for collision-allowance purposes. link_base and link1 are deep inside the
+// for collision-allowance purposes. link_base and link_1 are deep inside the
 // base and unlikely to collide with anything, but we list them for completeness
 // so a single named-obstacle allow covers the whole arm.
-var armLinkSuffixes = []string{"link_base", "link1", "link2", "link3", "link4", "link5", "link6"}
+var armLinkSuffixes = []string{"link_base", "link_1", "link_2", "link_3", "link_4", "link_5", "link_6"}
 
 // gripperAllowedVsObstacle returns the frame pairs whose collision with the
 // named obstacle the planner should skip when the gripper is near it with
 // something in the claws. Covers the gripper (claws, case-gripper), the full
-// arm (link_base through link6), and the held object so brush-pasts anywhere
+// arm (link_base through link_6), and the held object so brush-pasts anywhere
 // along the arm or gripper housing don't fail planning.
 func (b *bartender) gripperAllowedVsObstacle(obstacle string) []AllowedCollision {
 	out := make([]AllowedCollision, 0, 3+len(armLinkSuffixes)+2)
@@ -907,7 +907,7 @@ func clampedAllowed(cfg *Config, held string) []AllowedCollision {
 		{Frame1: "claws-middle", Frame2: held},
 		{Frame1: cfg.GripperName + ":claws", Frame2: held},
 		{Frame1: cfg.GripperName + ":case-gripper", Frame2: held},
-		{Frame1: cfg.ArmName + ":link6", Frame2: held},
+		{Frame1: cfg.ArmName + ":link_6", Frame2: held},
 	}
 }
 
