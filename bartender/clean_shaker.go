@@ -15,6 +15,7 @@ const (
 	poseCleanerGrabLift       = "cleaner-grab-lift"
 	poseCleanerGrabCarryHover = "cleaner-grab-carry-hover"
 	poseCleanerHover          = "cleaner-hover"
+	poseCleanerMidHover       = "cleaner-mid-hover"
 	poseCleanerFlipHover      = "cleaner-flip-hover"
 	poseCleanerApproach       = "cleaner-approach"
 	poseCleanerPress          = "cleaner-press"
@@ -55,6 +56,11 @@ func (b *bartender) cleanHeldShaker(ctx context.Context, sw toggleswitch.Switch,
 	if _, err := b.carryHeldLevel(ctx, sw, poseCleanerHover, cleanerAllow...); err != nil {
 		return fmt.Errorf("carry to cleaner-hover: %w", err)
 	}
+	// Mid-hover forces the ~180° wrist flip to go the positive direction so the
+	// shaker opening doesn't pass over the table.
+	if _, err := b.moveArmToPoseOnSwitch(ctx, sw, poseCleanerMidHover, cleanerAllow...); err != nil {
+		return fmt.Errorf("mid-hover before flipping shaker upside down: %w", err)
+	}
 	if _, err := b.moveArmToPoseOnSwitch(ctx, sw, poseCleanerFlipHover, cleanerAllow...); err != nil {
 		return fmt.Errorf("flip shaker upside down at cleaner-hover: %w", err)
 	}
@@ -72,6 +78,9 @@ func (b *bartender) cleanHeldShaker(ctx context.Context, sw toggleswitch.Switch,
 	}
 	if _, err := b.linearCarryToPose(ctx, sw, poseCleanerFlipHover, cleanerAllow...); err != nil {
 		return fmt.Errorf("linear-retreat to cleaner-flip-hover: %w", err)
+	}
+	if _, err := b.moveArmToPoseOnSwitch(ctx, sw, poseCleanerMidHover, cleanerAllow...); err != nil {
+		return fmt.Errorf("mid-hover before flipping shaker upright: %w", err)
 	}
 	if _, err := b.moveArmToPoseOnSwitch(ctx, sw, poseCleanerHover, cleanerAllow...); err != nil {
 		return fmt.Errorf("flip shaker upright at cleaner-hover: %w", err)
