@@ -40,7 +40,7 @@ func (b *bartender) syncedPourTilt(ctx context.Context, approach, preTilt, tilt 
 		OrientationToleranceDegs: offset.orientationToleranceDegs(),
 	}
 	withLink := func(c *motionplan.Constraints) *motionplan.Constraints {
-		out := b.withAllowedCollisions(c, nil)
+		out := b.withAllowedCollisions(c, b.strainerOnShakerAllowed())
 		if out == nil {
 			out = &motionplan.Constraints{}
 		}

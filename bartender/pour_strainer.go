@@ -92,7 +92,7 @@ func (b *bartender) strainerArmToPose(ctx context.Context, sw toggleswitch.Switc
 
 // strainerArmLinearToPose plans a linear move for arm-2 to the named pose. Use for the final
 // descent onto the shaker and the lift off.
-func (b *bartender) strainerArmLinearToPose(ctx context.Context, sw toggleswitch.Switch, poseName string) (time.Duration, error) {
+func (b *bartender) strainerArmLinearToPose(ctx context.Context, sw toggleswitch.Switch, poseName string, allowed ...AllowedCollision) (time.Duration, error) {
 	pd, err := fetchPose(ctx, sw, poseName)
 	if err != nil {
 		return 0, err
@@ -103,8 +103,15 @@ func (b *bartender) strainerArmLinearToPose(ctx context.Context, sw toggleswitch
 			OrientationToleranceDegs: pd.linearOrientationToleranceDegs(),
 		}},
 	}
+	constraints = b.withAllowedCollisions(constraints, allowed)
 	label := sw.Name().ShortName() + ":" + poseName + ":linear"
 	return b.strainerArmMoveToResolvedPose(ctx, pd, label, constraints, nil)
+}
+
+// strainerOnShakerAllowed lets the arm-2 strainer rest on the arm-1 shaker; required whenever
+// pour-strainer-on-shaker is the goal or start of a move, since the two held geometries touch.
+func (b *bartender) strainerOnShakerAllowed() []AllowedCollision {
+	return []AllowedCollision{{Frame1: arm2HeldObjectFrameName, Frame2: heldObjectFrameName}}
 }
 
 // strainerArmCapShaker runs steps 2-3 of the strainer-during-pour sequence: arm-2 moves from its
@@ -113,7 +120,7 @@ func (b *bartender) strainerArmCapShaker(ctx context.Context, sw toggleswitch.Sw
 	if _, err := b.strainerArmToPose(ctx, sw, posePourStrainerOverShaker); err != nil {
 		return fmt.Errorf("arm-2 to %s: %w", posePourStrainerOverShaker, err)
 	}
-	if _, err := b.strainerArmLinearToPose(ctx, sw, posePourStrainerOnShaker); err != nil {
+	if _, err := b.strainerArmLinearToPose(ctx, sw, posePourStrainerOnShaker, b.strainerOnShakerAllowed()...); err != nil {
 		return fmt.Errorf("arm-2 linear to %s: %w", posePourStrainerOnShaker, err)
 	}
 	return nil
@@ -121,7 +128,7 @@ func (b *bartender) strainerArmCapShaker(ctx context.Context, sw toggleswitch.Sw
 
 // strainerArmReleaseAndHome runs steps 8-9: arm-2 lifts linearly from the shaker rim and returns home.
 func (b *bartender) strainerArmReleaseAndHome(ctx context.Context, sw toggleswitch.Switch) error {
-	if _, err := b.strainerArmLinearToPose(ctx, sw, posePourStrainerOverShaker); err != nil {
+	if _, err := b.strainerArmLinearToPose(ctx, sw, posePourStrainerOverShaker, b.strainerOnShakerAllowed()...); err != nil {
 		return fmt.Errorf("arm-2 lift from shaker: %w", err)
 	}
 	if _, err := b.strainerArmToPose(ctx, sw, posePourStrainerHome); err != nil {
