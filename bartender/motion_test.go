@@ -180,22 +180,96 @@ func TestCurrentInputsSeedsArm2WhenConfigured(t *testing.T) {
 	test.That(t, inputs["arm-2"], test.ShouldResemble, degsToInputs(a2Degs))
 }
 
-func TestFreezeArm2PinsOnlyTheRequestsCopy(t *testing.T) {
+func frozenFrames(req *armplanning.PlanRequest) []string {
+	if req.Constraints == nil {
+		return nil
+	}
+	var out []string
+	for _, c := range req.Constraints.FrozenFrameConstraint {
+		out = append(out, c.Frame)
+	}
+	return out
+}
+
+func TestFreezeUnmovedArmsFreezesOnlyArmsNoGoalMoves(t *testing.T) {
 	b := twoArmBartender(t, []float64{10, -80, 90, -90, -90, 0}, []float64{-45, -45, 45, 0, 45, 90})
-	fs, _, err := b.currentInputs(context.Background())
+	fs, inputs, err := b.currentInputs(context.Background())
 	test.That(t, err, test.ShouldBeNil)
-	shared := &motionplan.Constraints{}
-	req := &armplanning.PlanRequest{FrameSystem: fs, Constraints: shared}
+	held, err := referenceframe.NewStaticFrame(heldObjectFrameName, spatialmath.NewZeroPose())
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, fs.AddFrame(held, fs.Frame("arm-1")), test.ShouldBeNil)
+	pose := func(name string) referenceframe.FrameSystemPoses {
+		return referenceframe.FrameSystemPoses{name: referenceframe.NewPoseInFrame(referenceframe.World, spatialmath.NewZeroPose())}
+	}
+	movedArm1 := referenceframe.FrameSystemInputs{}
+	for k, v := range inputs {
+		movedArm1[k] = v
+	}
+	movedArm1["arm-1"] = degsToInputs([]float64{20, -80, 90, -90, -90, 0})
 
-	b.freezeArm2(req)
-	b.freezeArm2(req)
-	test.That(t, req.Constraints.FrozenFrameConstraint, test.ShouldResemble, []motionplan.FrozenFrameConstraint{{Frame: "arm-2"}})
-	test.That(t, shared.FrozenFrameConstraint, test.ShouldBeEmpty)
+	cases := []struct {
+		name string
+		goal *armplanning.PlanState
+		want []string
+	}{
+		{"arm-1 pose", armplanning.NewPlanState(pose("arm-1"), nil), []string{"arm-2"}},
+		{"held object on arm-1", armplanning.NewPlanState(pose(heldObjectFrameName), nil), []string{"arm-2"}},
+		{"arm-2 pose", armplanning.NewPlanState(pose("arm-2"), nil), []string{"arm-1"}},
+		{"both poses", armplanning.NewPlanState(referenceframe.FrameSystemPoses{
+			"arm-1": pose("arm-1")["arm-1"], "arm-2": pose("arm-2")["arm-2"],
+		}, nil), nil},
+		{"arm-1 joints with arm-2 copied", armplanning.NewPlanState(nil, movedArm1), []string{"arm-2"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			shared := &motionplan.Constraints{}
+			req := &armplanning.PlanRequest{
+				FrameSystem: fs,
+				StartState:  armplanning.NewPlanState(nil, inputs),
+				Goals:       []*armplanning.PlanState{tc.goal},
+				Constraints: shared,
+			}
+			b.freezeUnmovedArms(req)
+			b.freezeUnmovedArms(req)
+			test.That(t, frozenFrames(req), test.ShouldResemble, tc.want)
+			test.That(t, shared.FrozenFrameConstraint, test.ShouldBeEmpty)
+		})
+	}
 
-	b.arm2 = nil
-	unpinned := &armplanning.PlanRequest{FrameSystem: fs}
-	b.freezeArm2(unpinned)
-	test.That(t, unpinned.Constraints, test.ShouldBeNil)
+	t.Run("one arm configured", func(t *testing.T) {
+		single := &bartender{cfg: b.cfg, arm: b.arm}
+		req := &armplanning.PlanRequest{FrameSystem: fs, Goals: []*armplanning.PlanState{armplanning.NewPlanState(pose("arm-1"), nil)}}
+		single.freezeUnmovedArms(req)
+		test.That(t, req.Constraints, test.ShouldBeNil)
+	})
+}
+
+func TestPlanningArm2MoveKeepsArm1Still(t *testing.T) {
+	a1Degs := []float64{10, -80, 90, -90, -90, 0}
+	a2Degs := []float64{-45, -45, 45, 0, 45, 90}
+	b := twoArmBartender(t, a1Degs, a2Degs)
+	fs, inputs, err := b.currentInputs(context.Background())
+	test.That(t, err, test.ShouldBeNil)
+	tf, err := fs.Transform(inputs.ToLinearInputs(), referenceframe.NewPoseInFrame("arm-2", spatialmath.NewZeroPose()), referenceframe.World)
+	test.That(t, err, test.ShouldBeNil)
+	here := tf.(*referenceframe.PoseInFrame).Pose()
+	goal := spatialmath.NewPose(r3.Vector{X: here.Point().X, Y: here.Point().Y, Z: here.Point().Z + 50}, here.Orientation())
+
+	plan, err := b.planMotion(context.Background(), &armplanning.PlanRequest{
+		FrameSystem: fs,
+		StartState:  armplanning.NewPlanState(nil, inputs),
+		Goals: []*armplanning.PlanState{armplanning.NewPlanState(
+			referenceframe.FrameSystemPoses{"arm-2": referenceframe.NewPoseInFrame(referenceframe.World, goal)}, nil)},
+	}, "strainer-arm")
+	test.That(t, err, test.ShouldBeNil)
+	arm1Steps, err := plan.Trajectory().GetFrameInputs("arm-1")
+	test.That(t, err, test.ShouldBeNil)
+	for _, step := range arm1Steps {
+		test.That(t, step, test.ShouldResemble, degsToInputs(a1Degs))
+	}
+	arm2Steps, err := plan.Trajectory().GetFrameInputs("arm-2")
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, arm2Steps[len(arm2Steps)-1], test.ShouldNotResemble, degsToInputs(a2Degs))
 }
 
 // The loading-spot pickup on 2026-12-17 failed because backtracking varied only the unfrozen arm-2.
