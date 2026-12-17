@@ -284,6 +284,7 @@ func (b *bartender) planMotion(ctx context.Context, req *armplanning.PlanRequest
 		}
 	}
 	b.logger.Infof("plan %s: held attached=%v, frames=%v", label, hasHeld, req.FrameSystem.FrameNames())
+	b.freezeUnmovedArms(req)
 	start := time.Now()
 	plan, _, err := armplanning.PlanMotion(ctx, b.logger, req)
 	duration := time.Since(start).Round(time.Millisecond)
@@ -293,6 +294,80 @@ func (b *bartender) planMotion(ctx context.Context, req *armplanning.PlanRequest
 	}
 	b.logger.Infof("planned %s in %s", label, duration)
 	return plan, nil
+}
+
+// freezeUnmovedArms pins each arm the request doesn't move at its start inputs. Left unfrozen,
+// the planner nudges the other arm out of the way in plans we never execute on it, and
+// backtracking spends its retries varying it.
+func (b *bartender) freezeUnmovedArms(req *armplanning.PlanRequest) {
+	if b.arm2 == nil || b.cfg.Arm2Name == "" {
+		return
+	}
+	var freeze []string
+	for _, name := range []string{b.cfg.ArmName, b.cfg.Arm2Name} {
+		if req.FrameSystem.Frame(name) != nil && !goalsMoveArm(req, name) {
+			freeze = append(freeze, name)
+		}
+	}
+	if len(freeze) == 0 {
+		return
+	}
+	out := cloneConstraints(req.Constraints)
+	for _, name := range freeze {
+		if !slices.ContainsFunc(out.FrozenFrameConstraint, func(c motionplan.FrozenFrameConstraint) bool { return c.Frame == name }) {
+			out.AddFrozenFrameConstraint(motionplan.FrozenFrameConstraint{Frame: name})
+		}
+	}
+	req.Constraints = out
+}
+
+// cloneConstraints copies c so a request can add to its constraints without changing ones other
+// requests share. TestCloneConstraintsCopiesEveryField fails if rdk adds a field this misses.
+func cloneConstraints(c *motionplan.Constraints) *motionplan.Constraints {
+	if c == nil {
+		return motionplan.NewEmptyConstraints()
+	}
+	out := motionplan.NewConstraints(
+		slices.Clone(c.LinearConstraint),
+		slices.Clone(c.PseudolinearConstraint),
+		slices.Clone(c.OrientationConstraint),
+		slices.Clone(c.CollisionSpecification),
+	)
+	out.FrozenFrameConstraint = slices.Clone(c.FrozenFrameConstraint)
+	out.RelativePoseConstraint = slices.Clone(c.RelativePoseConstraint)
+	return out
+}
+
+// goalsMoveArm reports whether any goal poses a frame carried by arm, or sets arm's joints away
+// from the start. jointGoalInputs copies every frame's start inputs into its goal, so naming an
+// arm at its start inputs doesn't count. When unsure it says yes, since freezing an arm that a
+// goal needs makes the plan fail.
+func goalsMoveArm(req *armplanning.PlanRequest, arm string) bool {
+	var start referenceframe.FrameSystemInputs
+	if req.StartState != nil {
+		start = req.StartState.Configuration()
+	}
+	for _, goal := range req.Goals {
+		for name := range goal.Poses() {
+			f := req.FrameSystem.Frame(name)
+			if f == nil {
+				return true
+			}
+			chain, err := req.FrameSystem.TracebackFrame(f)
+			if err != nil || slices.ContainsFunc(chain, func(c referenceframe.Frame) bool { return c.Name() == arm }) {
+				return true
+			}
+		}
+		want, ok := goal.Configuration()[arm]
+		if !ok {
+			continue
+		}
+		have, ok := start[arm]
+		if !ok || len(have) != len(want) || referenceframe.InputsLinfDistance(have, want) > 1e-9 {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *bartender) savePlan(ctx context.Context, req *armplanning.PlanRequest, plan motionplan.Plan, label string) {
@@ -523,6 +598,7 @@ func (b *bartender) planPoseSequence(ctx context.Context, seqLabel string, moves
 		if berr != nil {
 			return nil, fmt.Errorf("build %s: %w", mv.label, berr)
 		}
+		b.freezeUnmovedArms(req)
 		reqs[i] = req
 	}
 	start := time.Now()
@@ -778,15 +854,12 @@ func (b *bartender) withAllowedCollisions(constraints *motionplan.Constraints, a
 	if len(filtered) == 0 {
 		return constraints
 	}
-	out := &motionplan.Constraints{}
-	if constraints != nil {
-		*out = *constraints
-	}
 	allows := make([]motionplan.CollisionSpecificationAllowedFrameCollisions, len(filtered))
 	for i, a := range filtered {
 		allows[i] = motionplan.CollisionSpecificationAllowedFrameCollisions{Frame1: a.Frame1, Frame2: a.Frame2}
 	}
-	out.CollisionSpecification = append(slices.Clip(out.CollisionSpecification), motionplan.CollisionSpecification{Allows: allows})
+	out := cloneConstraints(constraints)
+	out.AddCollisionSpecification(motionplan.CollisionSpecification{Allows: allows})
 	return out
 }
 

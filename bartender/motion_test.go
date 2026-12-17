@@ -2,8 +2,11 @@ package bartender
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"os"
+	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -11,11 +14,15 @@ import (
 	"go.viam.com/rdk/components/arm"
 	"go.viam.com/rdk/components/arm/kinematics"
 	"go.viam.com/rdk/logging"
+	"go.viam.com/rdk/motionplan"
+	"go.viam.com/rdk/motionplan/armplanning"
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/robot/framesystem"
 	"go.viam.com/rdk/spatialmath"
 	"go.viam.com/rdk/testutils/inject"
 	"go.viam.com/test"
+
+	"github.com/viam-labs/cocktail-bot/bartender/filesaver"
 )
 
 func TestMoveOptionsFromCfgNilWhenZero(t *testing.T) {
@@ -138,7 +145,9 @@ func TestFetchPoseCircleParams(t *testing.T) {
 	}
 }
 
-func TestCurrentInputsSeedsArm2WhenConfigured(t *testing.T) {
+// twoArmBartender has UR5e arm-1 at the world origin and arm-2 a metre along x, at a1Degs and a2Degs.
+func twoArmBartender(t *testing.T, a1Degs, a2Degs []float64) *bartender {
+	t.Helper()
 	model1, err := kinematics.ModelFromName("ur5e", "arm-1")
 	test.That(t, err, test.ShouldBeNil)
 	model2, err := kinematics.ModelFromName("ur5e", "arm-2")
@@ -153,17 +162,192 @@ func TestCurrentInputsSeedsArm2WhenConfigured(t *testing.T) {
 		}}, nil
 	}
 	a1 := inject.NewArm("arm-1")
-	a1Degs := []float64{10, -80, 90, -90, -90, 0}
 	a1.CurrentInputsFunc = func(context.Context) ([]referenceframe.Input, error) { return degsToInputs(a1Degs), nil }
+	a1.MoveThroughJointPositionsFunc = func(context.Context, [][]referenceframe.Input, *arm.MoveOptions, map[string]any) error { return nil }
 	a2 := inject.NewArm("arm-2")
-	a2Degs := []float64{-45, -45, 45, 0, 45, 90}
 	a2.CurrentInputsFunc = func(context.Context) ([]referenceframe.Input, error) { return degsToInputs(a2Degs), nil }
-	b := &bartender{cfg: &Config{ArmName: "arm-1", Arm2Name: "arm-2"}, fsSvc: fsSvc, arm: a1, arm2: a2, logger: logging.NewTestLogger(t)}
+	return &bartender{cfg: &Config{ArmName: "arm-1", Arm2Name: "arm-2"}, fsSvc: fsSvc, arm: a1, arm2: a2, logger: logging.NewTestLogger(t)}
+}
+
+func TestCurrentInputsSeedsArm2WhenConfigured(t *testing.T) {
+	a1Degs := []float64{10, -80, 90, -90, -90, 0}
+	a2Degs := []float64{-45, -45, 45, 0, 45, 90}
+	b := twoArmBartender(t, a1Degs, a2Degs)
 
 	_, inputs, err := b.currentInputs(context.Background())
 	test.That(t, err, test.ShouldBeNil)
 	test.That(t, inputs["arm-1"], test.ShouldResemble, degsToInputs(a1Degs))
 	test.That(t, inputs["arm-2"], test.ShouldResemble, degsToInputs(a2Degs))
+}
+
+func frozenFrames(req *armplanning.PlanRequest) []string {
+	if req.Constraints == nil {
+		return nil
+	}
+	var out []string
+	for _, c := range req.Constraints.FrozenFrameConstraint {
+		out = append(out, c.Frame)
+	}
+	return out
+}
+
+func TestFreezeUnmovedArmsFreezesOnlyArmsNoGoalMoves(t *testing.T) {
+	b := twoArmBartender(t, []float64{10, -80, 90, -90, -90, 0}, []float64{-45, -45, 45, 0, 45, 90})
+	fs, inputs, err := b.currentInputs(context.Background())
+	test.That(t, err, test.ShouldBeNil)
+	held, err := referenceframe.NewStaticFrame(heldObjectFrameName, spatialmath.NewZeroPose())
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, fs.AddFrame(held, fs.Frame("arm-1")), test.ShouldBeNil)
+	pose := func(name string) referenceframe.FrameSystemPoses {
+		return referenceframe.FrameSystemPoses{name: referenceframe.NewPoseInFrame(referenceframe.World, spatialmath.NewZeroPose())}
+	}
+	movedArm1 := referenceframe.FrameSystemInputs{}
+	for k, v := range inputs {
+		movedArm1[k] = v
+	}
+	movedArm1["arm-1"] = degsToInputs([]float64{20, -80, 90, -90, -90, 0})
+
+	cases := []struct {
+		name string
+		goal *armplanning.PlanState
+		want []string
+	}{
+		{"arm-1 pose", armplanning.NewPlanState(pose("arm-1"), nil), []string{"arm-2"}},
+		{"held object on arm-1", armplanning.NewPlanState(pose(heldObjectFrameName), nil), []string{"arm-2"}},
+		{"arm-2 pose", armplanning.NewPlanState(pose("arm-2"), nil), []string{"arm-1"}},
+		{"both poses", armplanning.NewPlanState(referenceframe.FrameSystemPoses{
+			"arm-1": pose("arm-1")["arm-1"], "arm-2": pose("arm-2")["arm-2"],
+		}, nil), nil},
+		{"arm-1 joints with arm-2 copied", armplanning.NewPlanState(nil, movedArm1), []string{"arm-2"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			shared := &motionplan.Constraints{}
+			req := &armplanning.PlanRequest{
+				FrameSystem: fs,
+				StartState:  armplanning.NewPlanState(nil, inputs),
+				Goals:       []*armplanning.PlanState{tc.goal},
+				Constraints: shared,
+			}
+			b.freezeUnmovedArms(req)
+			b.freezeUnmovedArms(req)
+			test.That(t, frozenFrames(req), test.ShouldResemble, tc.want)
+			test.That(t, shared.FrozenFrameConstraint, test.ShouldBeEmpty)
+		})
+	}
+
+	t.Run("one arm configured", func(t *testing.T) {
+		single := &bartender{cfg: b.cfg, arm: b.arm}
+		req := &armplanning.PlanRequest{FrameSystem: fs, Goals: []*armplanning.PlanState{armplanning.NewPlanState(pose("arm-1"), nil)}}
+		single.freezeUnmovedArms(req)
+		test.That(t, req.Constraints, test.ShouldBeNil)
+	})
+}
+
+func TestCloneConstraintsCopiesEveryField(t *testing.T) {
+	orig := &motionplan.Constraints{
+		LinearConstraint:       []motionplan.LinearConstraint{{LineToleranceMm: 1}},
+		PseudolinearConstraint: []motionplan.PseudolinearConstraint{{LineToleranceFactor: 2}},
+		OrientationConstraint:  []motionplan.OrientationConstraint{{OrientationToleranceDegs: 3}},
+		CollisionSpecification: []motionplan.CollisionSpecification{{Allows: []motionplan.CollisionSpecificationAllowedFrameCollisions{{Frame1: "a", Frame2: "b"}}}},
+		FrozenFrameConstraint:  []motionplan.FrozenFrameConstraint{{Frame: "c"}},
+		RelativePoseConstraint: []motionplan.RelativePoseConstraint{{FrameA: "e", FrameB: "f", Offset: spatialmath.NewZeroPose()}},
+	}
+	v := reflect.ValueOf(*orig)
+	for i := range v.NumField() {
+		test.That(t, v.Field(i).IsZero(), test.ShouldBeFalse)
+	}
+
+	clone := cloneConstraints(orig)
+	test.That(t, clone, test.ShouldResemble, orig)
+	clone.AddFrozenFrameConstraint(motionplan.FrozenFrameConstraint{Frame: "d"})
+	clone.AddLinearConstraint(motionplan.LinearConstraint{})
+	test.That(t, orig.FrozenFrameConstraint, test.ShouldHaveLength, 1)
+	test.That(t, orig.LinearConstraint, test.ShouldHaveLength, 1)
+
+	test.That(t, cloneConstraints(nil), test.ShouldResemble, motionplan.NewEmptyConstraints())
+}
+
+func TestPlanningArm2MoveKeepsArm1Still(t *testing.T) {
+	a1Degs := []float64{10, -80, 90, -90, -90, 0}
+	a2Degs := []float64{-45, -45, 45, 0, 45, 90}
+	b := twoArmBartender(t, a1Degs, a2Degs)
+	fs, inputs, err := b.currentInputs(context.Background())
+	test.That(t, err, test.ShouldBeNil)
+	tf, err := fs.Transform(inputs.ToLinearInputs(), referenceframe.NewPoseInFrame("arm-2", spatialmath.NewZeroPose()), referenceframe.World)
+	test.That(t, err, test.ShouldBeNil)
+	here := tf.(*referenceframe.PoseInFrame).Pose()
+	goal := spatialmath.NewPose(r3.Vector{X: here.Point().X, Y: here.Point().Y, Z: here.Point().Z + 50}, here.Orientation())
+
+	plan, err := b.planMotion(context.Background(), &armplanning.PlanRequest{
+		FrameSystem: fs,
+		StartState:  armplanning.NewPlanState(nil, inputs),
+		Goals: []*armplanning.PlanState{armplanning.NewPlanState(
+			referenceframe.FrameSystemPoses{"arm-2": referenceframe.NewPoseInFrame(referenceframe.World, goal)}, nil)},
+	}, "strainer-arm")
+	test.That(t, err, test.ShouldBeNil)
+	arm1Steps, err := plan.Trajectory().GetFrameInputs("arm-1")
+	test.That(t, err, test.ShouldBeNil)
+	for _, step := range arm1Steps {
+		test.That(t, step, test.ShouldResemble, degsToInputs(a1Degs))
+	}
+	arm2Steps, err := plan.Trajectory().GetFrameInputs("arm-2")
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, arm2Steps[len(arm2Steps)-1], test.ShouldNotResemble, degsToInputs(a2Degs))
+}
+
+// The loading-spot pickup on 2026-12-17 failed because backtracking varied only the unfrozen arm-2.
+// Read back the saved requests: an easy plan leaves arm-2 still whether or not it is frozen.
+func TestPlansFreezeArm2(t *testing.T) {
+	a1Degs := []float64{10, -80, 90, -90, -90, 0}
+	a2Degs := []float64{-45, -45, 45, 0, 45, 90}
+	b := twoArmBartender(t, a1Degs, a2Degs)
+	dir := t.TempDir()
+	b.filesaver = filesaver.New(dir, b.logger)
+	ctx := ctxWithOrderID(context.Background(), "test")
+	fs, inputs, err := b.currentInputs(ctx)
+	test.That(t, err, test.ShouldBeNil)
+	tf, err := fs.Transform(inputs.ToLinearInputs(), referenceframe.NewPoseInFrame("arm-1", spatialmath.NewZeroPose()), referenceframe.World)
+	test.That(t, err, test.ShouldBeNil)
+	here := tf.(*referenceframe.PoseInFrame).Pose()
+	shifted := func(dz float64) *poseData {
+		return &poseData{
+			pose:     spatialmath.NewPose(r3.Vector{X: here.Point().X, Y: here.Point().Y, Z: here.Point().Z + dz}, here.Orientation()),
+			refFrame: referenceframe.World,
+		}
+	}
+
+	plans, err := b.planPoseSequence(ctx, "seq", []seqMove{
+		{label: "seq-up", pd: shifted(50)},
+		{label: "seq-down", pd: shifted(-50)},
+	})
+	test.That(t, err, test.ShouldBeNil)
+	_, err = b.moveToResolvedPose(ctx, shifted(30), "single", nil, nil)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, b.filesaver.Close(), test.ShouldBeNil)
+
+	for _, p := range plans {
+		steps, err := p.Trajectory().GetFrameInputs("arm-2")
+		test.That(t, err, test.ShouldBeNil)
+		for _, step := range steps {
+			test.That(t, step, test.ShouldResemble, degsToInputs(a2Degs))
+		}
+	}
+	saved, err := filepath.Glob(filepath.Join(dir, "tag=test", "*.json"))
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, saved, test.ShouldHaveLength, 3)
+	for _, path := range saved {
+		f, err := os.Open(path)
+		test.That(t, err, test.ShouldBeNil)
+		var req struct {
+			Constraints *motionplan.Constraints `json:"constraints"`
+		}
+		err = json.NewDecoder(f).Decode(&req)
+		test.That(t, f.Close(), test.ShouldBeNil)
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, req.Constraints, test.ShouldNotBeNil)
+		test.That(t, req.Constraints.FrozenFrameConstraint, test.ShouldContain, motionplan.FrozenFrameConstraint{Frame: "arm-2"})
+	}
 }
 
 // jointPoseBartender has a UR5e at startDegs and a switch whose only pose is a joint-space pose at poseDegs.
