@@ -122,6 +122,13 @@ func (b *bartender) makeCocktail(ctx context.Context, plan drinkPlan) error {
 				return fmt.Errorf("step %d mix mode %q is not yet supported", i+1, mode)
 			}
 		case "strain":
+			// When the two-arm strainer-during-pour feature is configured, arm-2 holds the
+			// strainer over the shaker during the serve tilt — no need to fit the hand
+			// strainer first. The serveFromShaker call below detects this via
+			// pourStrainerEnabled() and runs the synced flow automatically.
+			if b.cfg.pourStrainerEnabled() {
+				break
+			}
 			b.setPhase("Fitting the strainer")
 			if err := b.strain(ctx, d); err != nil {
 				return fmt.Errorf("step %d strain: %w", i+1, err)
@@ -158,7 +165,7 @@ func (b *bartender) makeCocktail(ctx context.Context, plan drinkPlan) error {
 		if err := b.serveFromShaker(ctx, serveSw, d.ServeMs, glassAllow...); err != nil {
 			return fmt.Errorf("serve: %w", err)
 		}
-		if strained {
+		if strained && !b.cfg.pourStrainerEnabled() {
 			if err := b.unstrain(ctx, d); err != nil {
 				return err
 			}
