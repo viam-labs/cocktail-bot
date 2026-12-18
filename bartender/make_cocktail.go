@@ -62,14 +62,8 @@ func (b *bartender) makeCocktail(ctx context.Context, plan drinkPlan) error {
 	// pour goes straight into the serving glass. Otherwise all pours fill the
 	// shaker and the shaker gets served at the end.
 	shaker := usesShaker(steps)
-	mixed := false
 	strained := false
 	for _, s := range steps {
-		// A stir leaves the shaker at shaker-home with the gripper empty, so
-		// only a shake counts as ending with the shaker held.
-		if s.Kind == "mix" && s.MixMode != "stir" {
-			mixed = true
-		}
 		if s.Kind == "strain" {
 			strained = true
 		}
