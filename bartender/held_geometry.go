@@ -141,6 +141,37 @@ func (b *bartender) detachArm2HeldStrainer() {
 	b.arm2HeldGeomFrame = nil
 }
 
+// attachArm2HeldCap hangs the cap-shaker geometry off arm-2's gripper using the SAME frame
+// name as the strainer (arm2HeldObjectFrameName) — arm-2 holds one object at a time.
+// Call this (after detachArm2HeldStrainer) when arm-2 is physically holding the cap-shaker
+// for the two-arm shake flow. No-op if two_arm_shake config block is unset.
+func (b *bartender) attachArm2HeldCap(ctx context.Context) error {
+	if b.cfg.TwoArmShake == nil || b.cfg.TwoArmShake.Arm2HeldCapGeometry == nil {
+		return nil
+	}
+	g := b.cfg.TwoArmShake.Arm2HeldCapGeometry
+	if b.arm2HeldGeomFrame != nil {
+		return errors.New("attachArm2HeldCap: arm-2 already has a held geometry; detach first")
+	}
+	localPose := spatialmath.NewPose(r3.Vector{X: 0, Y: 0, Z: -g.ZOffsetMM}, &spatialmath.OrientationVectorDegrees{OZ: 1})
+	var geom spatialmath.Geometry
+	var err error
+	if g.isBox() {
+		geom, err = spatialmath.NewBox(localPose, r3.Vector{X: g.XMM, Y: g.YMM, Z: g.ZMM}, arm2HeldObjectFrameName)
+	} else {
+		geom, err = spatialmath.NewCapsule(localPose, g.RadiusMM, g.LengthMM, arm2HeldObjectFrameName)
+	}
+	if err != nil {
+		return fmt.Errorf("build arm2-held cap geometry: %w", err)
+	}
+	frame, err := referenceframe.NewStaticFrameWithGeometry(arm2HeldObjectFrameName, spatialmath.NewZeroPose(), geom)
+	if err != nil {
+		return err
+	}
+	b.arm2HeldGeomFrame = frame
+	return nil
+}
+
 // attachParked models the parked bottle as standing upright on the table at
 // gripPoint, wherever the gripper happened to point when it let go.
 func (b *bartender) attachParked(gripPoint r3.Vector) error {

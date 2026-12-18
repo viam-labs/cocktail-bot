@@ -76,6 +76,9 @@ func (b *bartender) DoCommand(ctx context.Context, cmd map[string]any) (map[stri
 	if raw, ok := cmd["pour_into_shaker"]; ok {
 		return b.handlePourIntoShaker(ctx, raw)
 	}
+	if raw, ok := cmd["two_arm_shake"]; ok {
+		return b.handleTwoArmShake(ctx, raw)
+	}
 	if raw, ok := cmd["attach_strainer"]; ok {
 		return b.handleStrainer(ctx, "attach_strainer", raw, b.attachStrainer)
 	}
@@ -139,7 +142,7 @@ func (b *bartender) DoCommand(ctx context.Context, cmd map[string]any) (map[stri
 	if raw, ok := cmd["move_bottle"]; ok {
 		return b.handleMoveBottle(ctx, raw)
 	}
-	return nil, fmt.Errorf("unknown command, supported: get_queue, start_next, cancel_order, get_status, cancel, execute_action, pickup_pour_return, grab_bottle, grab_shaker, dispense_ice, pour_into_glasses, find_glass, find_and_pour, find_and_pour_from_shaker, mix, stir, pour_from_shaker, clean_shaker, open_fridge_door, close_fridge_door, pour_into_shaker, attach_strainer, return_strainer, get_recipes, get_glasses, get_pour_menus, get_inventory, get_bottles, update_inventory_item, delete_inventory_item, update_recipes, update_pour_menus, update_slot_assignment, clear_slot_assignment, update_pourer_oz, update_category, update_whiskey_profile, clear_whiskey_profile, make_cocktail, stock_bottle, retrieve_bottle, move_bottle")
+	return nil, fmt.Errorf("unknown command, supported: get_queue, start_next, cancel_order, get_status, cancel, execute_action, pickup_pour_return, grab_bottle, grab_shaker, dispense_ice, pour_into_glasses, find_glass, find_and_pour, find_and_pour_from_shaker, mix, stir, pour_from_shaker, clean_shaker, open_fridge_door, close_fridge_door, pour_into_shaker, two_arm_shake, attach_strainer, return_strainer, get_recipes, get_glasses, get_pour_menus, get_inventory, get_bottles, update_inventory_item, delete_inventory_item, update_recipes, update_pour_menus, update_slot_assignment, clear_slot_assignment, update_pourer_oz, update_category, update_whiskey_profile, clear_whiskey_profile, make_cocktail, stock_bottle, retrieve_bottle, move_bottle")
 }
 
 func (b *bartender) handleGetQueue() (map[string]any, error) {
@@ -584,6 +587,56 @@ func parseStir(raw any) (string, int, error) {
 		return "", 0, fmt.Errorf("stir: 'dwell_ms' must be >= 0")
 	}
 	return station, dwellMs, nil
+}
+
+func (b *bartender) handleTwoArmShake(ctx context.Context, raw any) (map[string]any, error) {
+	cycles, err := parseTwoArmShake(raw)
+	if err != nil {
+		return nil, err
+	}
+	ctx = ctxWithOrderID(ctx, "manual-"+time.Now().UTC().Format("20060102_150405"))
+	ctx, done, err := b.claim(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	start := time.Now()
+	if err := b.twoArmShake(ctx, cycles); err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"cycles":      cycles,
+		"duration_ms": time.Since(start).Milliseconds(),
+	}, nil
+}
+
+// parseTwoArmShake accepts {} (use configured default cycles) or {"cycles": N}.
+func parseTwoArmShake(raw any) (int, error) {
+	if raw == nil {
+		return 0, nil
+	}
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return 0, fmt.Errorf("two_arm_shake: expected object (possibly empty), got %T", raw)
+	}
+	v, present := m["cycles"]
+	if !present {
+		return 0, nil
+	}
+	switch n := v.(type) {
+	case float64:
+		if n < 0 {
+			return 0, fmt.Errorf("two_arm_shake: 'cycles' must be >= 0")
+		}
+		return int(n), nil
+	case int:
+		if n < 0 {
+			return 0, fmt.Errorf("two_arm_shake: 'cycles' must be >= 0")
+		}
+		return n, nil
+	default:
+		return 0, fmt.Errorf("two_arm_shake: 'cycles' must be a number")
+	}
 }
 
 func (b *bartender) handlePourFromShaker(ctx context.Context, raw any) (map[string]any, error) {

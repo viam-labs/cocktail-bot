@@ -243,7 +243,12 @@ func newBartender(ctx context.Context, deps resource.Dependencies, conf resource
 		logger.Warn("data_dir not set and VIAM_MODULE_DATA unset; recipes and inventory DoCommands unavailable, and the order queue is kept in memory only")
 	}
 
-	if cfg.Arm2HeldStrainerGeometry != nil {
+	switch {
+	case cfg.TwoArmShake != nil && cfg.TwoArmShake.Arm2HeldCapGeometry != nil:
+		if err := b.attachArm2HeldCap(ctx); err != nil {
+			return nil, fmt.Errorf("attach arm2 held cap: %w", err)
+		}
+	case cfg.Arm2HeldStrainerGeometry != nil:
 		if err := b.attachArm2HeldStrainer(ctx); err != nil {
 			return nil, fmt.Errorf("attach arm2 held strainer: %w", err)
 		}

@@ -92,6 +92,10 @@ type Config struct {
 	// Pourer oz (string key, e.g. "1.5") → dwell ms at the tilt; sizes not listed use pour_into_shaker_dwell_ms.
 	PourDwellMsByPourerOz map[string]int `json:"pour_dwell_ms_by_pourer_oz,omitempty"`
 	Fridge                *Fridge        `json:"fridge,omitempty"`
+	// Optional two-arm shaking feature. When enabled, the two_arm_shake DoCommand (and later
+	// make_cocktail, when wired up) uses arm-2 to cap arm-1's brew shaker and both arms stroke
+	// up/down synchronously instead of the mixer. Standalone-DoCommand only for now.
+	TwoArmShake *TwoArmShake `json:"two_arm_shake,omitempty"`
 }
 
 // StrainerOffset is the pose6 offset of arm-2's end-effector relative to arm-1's end-effector
@@ -140,6 +144,76 @@ func (s *StrainerOffset) overShakerLiftMM() float64 {
 		return s.OverShakerLiftMM
 	}
 	return defaultStrainerOverShakerLiftMM
+}
+
+// TwoArmShake is the optional two-arm shake feature. Arm-1 carries the brew shaker to the
+// shake-mount pose; arm-2 descends its cap-shaker onto it; both arms stroke straight up/down
+// Cycles times at StrokeVel/Acc. Lock twist is intentionally not here yet — we'll add if the
+// cap doesn't stay seated during strokes.
+type TwoArmShake struct {
+	Enabled bool `json:"enabled"`
+	// Switcher with one pose on arm-1 ("mount") where the brew shaker sits during strokes.
+	ShakeMountSwitchName string `json:"shake_mount_switch_name,omitempty"`
+	// Switcher with one pose on arm-2 ("home") that arm-2 returns to after the shake.
+	Arm2ShakeSwitchName string `json:"arm2_shake_switch_name,omitempty"`
+	// Pose6 offset of arm-2's EE relative to arm-1's EE when the cap is physically seated on
+	// the brew shaker. Measured once with both arms mated; same convention and tolerance
+	// semantics as shaker_strainer_offset (reusing the struct).
+	ShakerCapOffset *StrainerOffset `json:"shaker_cap_offset,omitempty"`
+	// Geometry of the cap-shaker rigidly held on arm-2's gripper. Required when Enabled.
+	Arm2HeldCapGeometry *HeldObjectGeometry `json:"arm2_held_cap_geometry,omitempty"`
+	// Vertical gap (world +Z) between arm-2's seated-on-shaker pose and its hover pose
+	// above. Default 60mm.
+	OverMountLiftMM float64 `json:"over_mount_lift_mm,omitempty"`
+	// Number of up/down stroke cycles. Default 10.
+	Cycles int `json:"cycles,omitempty"`
+	// How far up/down each stroke travels (mm). Default 80.
+	AmplitudeMM float64 `json:"amplitude_mm,omitempty"`
+	// Sync-move speed/accel for each stroke. Default to serve_vel/serve_acc (proven at 20/40
+	// for the strainer pour). Bump cautiously — drift scales with speed.
+	StrokeVelDegsPerSec  float64 `json:"stroke_vel_degs_per_sec,omitempty"`
+	StrokeAccDegsPerSec2 float64 `json:"stroke_acc_degs_per_sec2,omitempty"`
+}
+
+const (
+	defaultTwoArmShakeOverMountLiftMM = 60.0
+	defaultTwoArmShakeCycles          = 10
+	defaultTwoArmShakeAmplitudeMM     = 80.0
+)
+
+func (t *TwoArmShake) overMountLiftMM() float64 {
+	if t.OverMountLiftMM > 0 {
+		return t.OverMountLiftMM
+	}
+	return defaultTwoArmShakeOverMountLiftMM
+}
+
+func (t *TwoArmShake) cycles() int {
+	if t.Cycles > 0 {
+		return t.Cycles
+	}
+	return defaultTwoArmShakeCycles
+}
+
+func (t *TwoArmShake) amplitudeMM() float64 {
+	if t.AmplitudeMM > 0 {
+		return t.AmplitudeMM
+	}
+	return defaultTwoArmShakeAmplitudeMM
+}
+
+func (c *Config) strokeVelDegsPerSec() float64 {
+	if c.TwoArmShake != nil && c.TwoArmShake.StrokeVelDegsPerSec > 0 {
+		return c.TwoArmShake.StrokeVelDegsPerSec
+	}
+	return c.ServeVelDegsPerSec
+}
+
+func (c *Config) strokeAccDegsPerSec2() float64 {
+	if c.TwoArmShake != nil && c.TwoArmShake.StrokeAccDegsPerSec2 > 0 {
+		return c.TwoArmShake.StrokeAccDegsPerSec2
+	}
+	return c.ServeAccDegsPerSec2
 }
 
 // ShakerCleaning is the v1 feature flag for rinsing the shaker on the cleaner
@@ -303,6 +377,9 @@ func (c *Config) Validate(path string) ([]string, []string, error) {
 			return nil, nil, err
 		}
 	}
+	if err := c.validateTwoArmShake(path, switcherSet); err != nil {
+		return nil, nil, err
+	}
 	if err := c.validatePourStrainer(path, switcherSet); err != nil {
 		return nil, nil, err
 	}
@@ -369,6 +446,39 @@ func (c *Config) validatePourStrainer(path string, switcherSet map[string]struct
 
 func (c *Config) pourStrainerEnabled() bool {
 	return c.PourStrainerSwitchName != "" && c.ShakerStrainerOffset != nil && c.Arm2Name != ""
+}
+
+func (c *Config) twoArmShakeEnabled() bool {
+	t := c.TwoArmShake
+	return t != nil && t.Enabled && t.ShakeMountSwitchName != "" && t.Arm2ShakeSwitchName != "" &&
+		t.ShakerCapOffset != nil && t.Arm2HeldCapGeometry != nil && c.Arm2Name != ""
+}
+
+// validateTwoArmShake checks the shake fields are internally consistent when Enabled.
+func (c *Config) validateTwoArmShake(path string, switcherSet map[string]struct{}) error {
+	t := c.TwoArmShake
+	if t == nil || !t.Enabled {
+		return nil
+	}
+	if c.Arm2Name == "" {
+		return errors.New(path + ".two_arm_shake: requires arm2_name")
+	}
+	if t.ShakeMountSwitchName == "" || t.Arm2ShakeSwitchName == "" {
+		return errors.New(path + ".two_arm_shake: shake_mount_switch_name and arm2_shake_switch_name are both required when enabled")
+	}
+	if _, ok := switcherSet[t.ShakeMountSwitchName]; !ok {
+		return fmt.Errorf("%s.two_arm_shake: shake_mount_switch_name %q is not in pose_switcher_names", path, t.ShakeMountSwitchName)
+	}
+	if _, ok := switcherSet[t.Arm2ShakeSwitchName]; !ok {
+		return fmt.Errorf("%s.two_arm_shake: arm2_shake_switch_name %q is not in pose_switcher_names", path, t.Arm2ShakeSwitchName)
+	}
+	if t.ShakerCapOffset == nil {
+		return errors.New(path + ".two_arm_shake: shaker_cap_offset is required when enabled")
+	}
+	if t.Arm2HeldCapGeometry == nil {
+		return errors.New(path + ".two_arm_shake: arm2_held_cap_geometry is required when enabled")
+	}
+	return nil
 }
 
 func (c *Config) dataDir() string {
