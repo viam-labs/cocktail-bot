@@ -71,11 +71,21 @@ func (b *bartender) syncedPourTilt(ctx context.Context, approach, preTilt, tilt 
 	if b.stationObstacle != "" {
 		strainerAllowed = append(strainerAllowed, AllowedCollision{Frame1: arm2HeldObjectFrameName, Frame2: b.stationObstacle})
 	}
+	// Force arm-1's EE to follow a straight line in world between each pair of consecutive
+	// serve-* poses. Without it the planner is free to arc through any x/y/z while rotating,
+	// which was producing visible y-axis wander during the tilt even though serve-approach,
+	// serve-pre-tilt and serve-tilt all share the same y. Tolerance is intentionally loose:
+	// the planner just needs to prefer the straight path, not fail if it has to bow 5mm.
+	linearConstraint := motionplan.LinearConstraint{
+		LineToleranceMm:          5,
+		OrientationToleranceDegs: 5,
+	}
 	withLink := func(c *motionplan.Constraints) *motionplan.Constraints {
 		out := b.withAllowedCollisions(c, strainerAllowed)
 		if out == nil {
 			out = &motionplan.Constraints{}
 		}
+		out.LinearConstraint = append(out.LinearConstraint, linearConstraint)
 		out.RelativePoseConstraint = append(out.RelativePoseConstraint, link)
 		return out
 	}
