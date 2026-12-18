@@ -37,9 +37,6 @@ func (b *bartender) twoArmShake(ctx context.Context, cyclesOverride int) error {
 	if b.arm2 == nil {
 		return errors.New("two_arm_shake: arm-2 is not available")
 	}
-	if b.heldGeomFrame == nil {
-		return errors.New("two_arm_shake: arm-1 must be holding the brew shaker (call grab_shaker first)")
-	}
 	if b.arm2HeldGeomFrame == nil && !b.cfg.TwoArmShake.UsePickupSequence {
 		return errors.New("two_arm_shake: arm-2 must have its cap-shaker attached (reconfigure with two_arm_shake.arm2_held_cap_geometry)")
 	}
