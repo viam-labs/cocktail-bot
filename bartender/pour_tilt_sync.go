@@ -63,10 +63,15 @@ func (b *bartender) syncedPourTilt(ctx context.Context, approach, preTilt, tilt 
 		return fmt.Errorf("start-state link check (should be identity since we just measured it): %w", cerr)
 	}
 
-	pivotInShaker, err := addPourPivots(fs, linearInputs)
+	shakerAt, err := worldPose(fs, linearInputs, heldObjectFrameName)
 	if err != nil {
 		return fmt.Errorf("synced pour tilt: %w", err)
 	}
+	strainerAt, err := worldPose(fs, linearInputs, arm2HeldObjectFrameName)
+	if err != nil {
+		return fmt.Errorf("synced pour tilt: %w", err)
+	}
+	strainerInShaker := spatialmath.PoseBetween(shakerAt, strainerAt)
 
 	// Arm-1's held shaker is allowed over the station's glass obstacle through
 	// the caller's overGlass. Arm-2's strainer is a separate carried frame, so
@@ -78,7 +83,7 @@ func (b *bartender) syncedPourTilt(ctx context.Context, approach, preTilt, tilt 
 		strainerAllowed = append(strainerAllowed, AllowedCollision{Frame1: arm2HeldObjectFrameName, Frame2: b.stationObstacle})
 	}
 	// Without it the planner may swing the shaker anywhere between serve-* poses. It applies to every
-	// goal frame, so both goals are the pour pivot: on the arms themselves it would force arm-2,
+	// goal frame, so both goals are the move's pivot: on the arms themselves it would force arm-2,
 	// which swings around the shaker, onto a straight line too, and the link can't hold.
 	linearConstraint := motionplan.LinearConstraint{
 		LineToleranceMm:          5,
@@ -106,12 +111,26 @@ func (b *bartender) syncedPourTilt(ctx context.Context, approach, preTilt, tilt 
 	reqs := make([]*armplanning.PlanRequest, len(stages))
 	opts := make([]*arm.MoveOptions, len(stages))
 	for i, pd := range stages {
-		req, err := b.buildSyncedTiltRequest(fs, fsInputs, pd, withLink(overGlass), pivotInShaker)
+		shakerGoal, err := b.syncedTiltShakerGoal(fs, linearInputs, pd)
+		if err != nil {
+			return fmt.Errorf("build %s: %w", labels[i], err)
+		}
+		// The move turns about the point its taught poses turn about, which the linear constraint then
+		// holds on its straight line.
+		pivot := turnPivot(shakerAt, shakerGoal)
+		pivotFrames, err := addPourPivotFrames(fs, i, pivot, strainerInShaker)
+		if err != nil {
+			return fmt.Errorf("build %s: %w", labels[i], err)
+		}
+		pivotGoal := referenceframe.NewPoseInFrame(referenceframe.World, spatialmath.Compose(shakerGoal, pivot))
+		goal := referenceframe.FrameSystemPoses{pivotFrames[0]: pivotGoal, pivotFrames[1]: pivotGoal}
+		req, err := b.buildSyncedTiltRequest(fs, fsInputs, pd, withLink(overGlass), goal)
 		if err != nil {
 			return fmt.Errorf("build %s: %w", labels[i], err)
 		}
 		reqs[i] = req
 		opts[i] = moveOptionsFromCfg(pd.velDegsPerSec, pd.accDegsPerSec2)
+		shakerAt = shakerGoal
 	}
 
 	start := time.Now()
@@ -158,131 +177,92 @@ func (b *bartender) syncedPourTilt(ctx context.Context, approach, preTilt, tilt 
 	return nil
 }
 
-// buildSyncedTiltRequest takes buildHeldRequest's held-object goal for arm-1 and aims both pour
-// pivots at that goal's pivot. Both arms need a goal; the relative-pose constraint has no goal of its own.
-func (b *bartender) buildSyncedTiltRequest(fs *referenceframe.FrameSystem, fsInputs referenceframe.FrameSystemInputs, pd *poseData, constraints *motionplan.Constraints, pivotInShaker spatialmath.Pose) (*armplanning.PlanRequest, error) {
+// syncedTiltShakerGoal is buildHeldRequest's world goal for the held shaker at pd.
+func (b *bartender) syncedTiltShakerGoal(fs *referenceframe.FrameSystem, inputs *referenceframe.LinearInputs, pd *poseData) (spatialmath.Pose, error) {
 	if b.heldGeomFrame == nil {
-		return nil, errors.New("buildSyncedTiltRequest: arm-1 must be holding the shaker")
+		return nil, errors.New("arm-1 must be holding the shaker")
 	}
+	destTF, err := fs.Transform(inputs, referenceframe.NewPoseInFrame(pd.refFrame, pd.pose), referenceframe.World)
+	if err != nil {
+		return nil, fmt.Errorf("transform goal to world: %w", err)
+	}
+	destComponent := pd.componentName
+	if destComponent == "" {
+		destComponent = b.cfg.ArmName
+	}
+	offTF, err := fs.Transform(inputs, referenceframe.NewPoseInFrame(heldObjectFrameName, spatialmath.NewZeroPose()), destComponent)
+	if err != nil {
+		return nil, fmt.Errorf("transform %q into %q: %w", heldObjectFrameName, destComponent, err)
+	}
+	return spatialmath.Compose(destTF.(*referenceframe.PoseInFrame).Pose(), offTF.(*referenceframe.PoseInFrame).Pose()), nil
+}
+
+// buildSyncedTiltRequest plans to goal under pd's and the held shaker's allowed collisions.
+func (b *bartender) buildSyncedTiltRequest(
+	fs *referenceframe.FrameSystem, fsInputs referenceframe.FrameSystemInputs, pd *poseData,
+	constraints *motionplan.Constraints, goal referenceframe.FrameSystemPoses,
+) (*armplanning.PlanRequest, error) {
 	if poseAllowed := b.poseAllowedCollisions(pd); len(poseAllowed) > 0 {
 		constraints = b.withAllowedCollisions(constraints, poseAllowed)
 	}
 	if heldAllowed := b.armAndGripperVsHeldAllowed(); len(heldAllowed) > 0 {
 		constraints = b.withAllowedCollisions(constraints, heldAllowed)
 	}
-	linearInputs := fsInputs.ToLinearInputs()
-	destTF, err := fs.Transform(linearInputs, referenceframe.NewPoseInFrame(pd.refFrame, pd.pose), referenceframe.World)
-	if err != nil {
-		return nil, fmt.Errorf("transform goal to world: %w", err)
-	}
-	arm1WorldGoal := destTF.(*referenceframe.PoseInFrame).Pose()
-
-	destComponent := pd.componentName
-	if destComponent == "" {
-		destComponent = b.cfg.ArmName
-	}
-	offTF, err := fs.Transform(linearInputs, referenceframe.NewPoseInFrame(heldObjectFrameName, spatialmath.NewZeroPose()), destComponent)
-	if err != nil {
-		return nil, fmt.Errorf("transform %q into %q: %w", heldObjectFrameName, destComponent, err)
-	}
-	heldGoalPose := spatialmath.Compose(arm1WorldGoal, offTF.(*referenceframe.PoseInFrame).Pose())
-	pivotGoal := referenceframe.NewPoseInFrame(referenceframe.World, spatialmath.Compose(heldGoalPose, pivotInShaker))
-
-	goal := armplanning.NewPlanState(
-		referenceframe.FrameSystemPoses{
-			shakerPourPivotFrameName:   pivotGoal,
-			strainerPourPivotFrameName: pivotGoal,
-		},
-		nil,
-	)
 	return &armplanning.PlanRequest{
 		FrameSystem: fs,
 		StartState:  armplanning.NewPlanState(nil, fsInputs),
-		Goals:       []*armplanning.PlanState{goal},
+		Goals:       []*armplanning.PlanState{armplanning.NewPlanState(goal, nil)},
 		Constraints: constraints,
 	}, nil
 }
 
-const (
-	shakerPourPivotFrameName   = "shaker-pour-pivot"
-	strainerPourPivotFrameName = "strainer-pour-pivot"
-)
+// minPivotTurnRad: a move that turns less than this has no meaningful turn axis.
+const minPivotTurnRad = math.Pi / 180
 
-// addPourPivots adds a frame at the shaker's mouth, the end of its geometry nearest the strainer,
-// and one on the strainer at the same point, so both arms' goals can name the point the pour turns
-// about. Returns the mouth in the shaker's frame.
-func addPourPivots(fs *referenceframe.FrameSystem, inputs *referenceframe.LinearInputs) (spatialmath.Pose, error) {
-	worldPose := func(name string) (spatialmath.Pose, error) {
-		tf, err := fs.Transform(inputs, referenceframe.NewZeroPoseInFrame(name), referenceframe.World)
-		if err != nil {
-			return nil, err
-		}
-		return tf.(*referenceframe.PoseInFrame).Pose(), nil
+// turnPivot is the point a rigid move from `from` to `to` turns about, in from's frame: the point on
+// the move's screw axis nearest from's origin. A move that barely turns gets from's origin.
+func turnPivot(from, to spatialmath.Pose) spatialmath.Pose {
+	move := spatialmath.PoseBetween(from, to)
+	aa := spatialmath.QuatToR4AA(move.Orientation().Quaternion())
+	axis := r3.Vector{X: aa.RX, Y: aa.RY, Z: aa.RZ}
+	if math.Abs(aa.Theta) < minPivotTurnRad || axis.Norm() == 0 {
+		return spatialmath.NewZeroPose()
 	}
-	firstGeometry := func(name string) (spatialmath.Geometry, error) {
-		f := fs.Frame(name)
-		if f == nil {
-			return nil, fmt.Errorf("no %q frame", name)
-		}
-		gif, err := f.Geometries(nil)
-		if err != nil {
-			return nil, err
-		}
-		if len(gif.Geometries()) == 0 {
-			return nil, fmt.Errorf("%q has no geometry", name)
-		}
-		return gif.Geometries()[0], nil
-	}
+	axis = axis.Normalize()
+	slide := move.Point()
+	across := slide.Sub(axis.Mul(axis.Dot(slide)))
+	onAxis := across.Add(axis.Cross(across).Mul(1 / math.Tan(aa.Theta/2))).Mul(0.5)
+	return spatialmath.NewPoseFromPoint(onAxis.Sub(axis.Mul(axis.Dot(onAxis))))
+}
 
-	shaker, err := worldPose(heldObjectFrameName)
-	if err != nil {
-		return nil, err
-	}
-	strainer, err := worldPose(arm2HeldObjectFrameName)
-	if err != nil {
-		return nil, err
-	}
-	shakerGeom, err := firstGeometry(heldObjectFrameName)
-	if err != nil {
-		return nil, err
-	}
-	capsule := shakerGeom.ToProtobuf().GetCapsule()
-	if capsule == nil {
-		return nil, errors.New("the pour pivot needs the held shaker's geometry to be a capsule")
-	}
-	strainerGeom, err := firstGeometry(arm2HeldObjectFrameName)
-	if err != nil {
-		return nil, err
-	}
-	strainerCenter := spatialmath.Compose(strainer, strainerGeom.Pose()).Point()
-
-	var pivotInShaker spatialmath.Pose
-	nearest := math.Inf(1)
-	for _, sign := range []float64{-1, 1} {
-		end := spatialmath.Compose(shakerGeom.Pose(), spatialmath.NewPoseFromPoint(r3.Vector{Z: sign * capsule.GetLengthMm() / 2}))
-		endInShaker := spatialmath.NewPoseFromPoint(end.Point())
-		if d := spatialmath.Compose(shaker, endInShaker).Point().Distance(strainerCenter); d < nearest {
-			nearest, pivotInShaker = d, endInShaker
-		}
-	}
-	pivotInStrainer := spatialmath.Compose(spatialmath.PoseInverse(strainer), spatialmath.Compose(shaker, pivotInShaker))
-
-	for _, p := range []struct {
-		name, parent string
-		pose         spatialmath.Pose
+// addPourPivotFrames adds move i's pivot on the held shaker and the same point on the arm-2 strainer,
+// and returns their names in that order.
+func addPourPivotFrames(fs *referenceframe.FrameSystem, i int, pivotInShaker, strainerInShaker spatialmath.Pose) ([2]string, error) {
+	names := [2]string{fmt.Sprintf("shaker-pour-pivot-%d", i), fmt.Sprintf("strainer-pour-pivot-%d", i)}
+	for j, f := range []struct {
+		parent string
+		pose   spatialmath.Pose
 	}{
-		{shakerPourPivotFrameName, heldObjectFrameName, pivotInShaker},
-		{strainerPourPivotFrameName, arm2HeldObjectFrameName, pivotInStrainer},
+		{heldObjectFrameName, pivotInShaker},
+		{arm2HeldObjectFrameName, spatialmath.Compose(spatialmath.PoseInverse(strainerInShaker), pivotInShaker)},
 	} {
-		f, err := referenceframe.NewStaticFrame(p.name, p.pose)
+		frame, err := referenceframe.NewStaticFrame(names[j], f.pose)
 		if err != nil {
-			return nil, err
+			return names, err
 		}
-		if err := fs.AddFrame(f, fs.Frame(p.parent)); err != nil {
-			return nil, err
+		if err := fs.AddFrame(frame, fs.Frame(f.parent)); err != nil {
+			return names, err
 		}
 	}
-	return pivotInShaker, nil
+	return names, nil
+}
+
+func worldPose(fs *referenceframe.FrameSystem, inputs *referenceframe.LinearInputs, name string) (spatialmath.Pose, error) {
+	tf, err := fs.Transform(inputs, referenceframe.NewZeroPoseInFrame(name), referenceframe.World)
+	if err != nil {
+		return nil, fmt.Errorf("transform %q to world: %w", name, err)
+	}
+	return tf.(*referenceframe.PoseInFrame).Pose(), nil
 }
 
 // liveRelativePose returns the current world-frame pose of arm2Name expressed in arm1Name's frame.
