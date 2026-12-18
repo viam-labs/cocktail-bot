@@ -7,8 +7,12 @@ import (
 	"time"
 
 	"github.com/viam-labs/cocktail-bot/bartender/order"
+	"go.viam.com/rdk/components/arm"
 	toggleswitch "go.viam.com/rdk/components/switch"
+	"go.viam.com/rdk/logging"
 	"go.viam.com/rdk/referenceframe"
+	"go.viam.com/rdk/robot/framesystem"
+	"go.viam.com/rdk/spatialmath"
 	"go.viam.com/rdk/testutils/inject"
 	"go.viam.com/test"
 )
@@ -196,4 +200,98 @@ func TestRinseCancelledDuringPowerOnDelayNeverTurnsCleanerOn(t *testing.T) {
 	test.That(t, err, test.ShouldNotBeNil)
 	test.That(t, err.Error(), test.ShouldContainSubstring, "power-on delay")
 	test.That(t, sw.calls(), test.ShouldBeEmpty)
+}
+
+// cleanerFlipBartender holds a shaker upright on the xArm at the machine's serve-approach joints on
+// 2026-12-18, with cleaner poses like the machine's and cleaner-mid-hover turned to midTheta. It
+// records the joints of every move the arm makes.
+func cleanerFlipBartender(t *testing.T, midTheta float64) (*bartender, *inject.Switch, *[][][]referenceframe.Input) {
+	t.Helper()
+	parts := xarm850FrameSystem(t)
+	fsSvc := inject.NewFrameSystemService("fs")
+	fsSvc.FrameSystemConfigFunc = func(context.Context) (*framesystem.Config, error) {
+		return &framesystem.Config{Parts: parts}, nil
+	}
+	current := degsToInputs([]float64{-15.77, -65.21, -82.33, 254.19, -84.21, -197.29})
+	var moves [][][]referenceframe.Input
+	a := inject.NewArm("arm")
+	a.CurrentInputsFunc = func(context.Context) ([]referenceframe.Input, error) { return current, nil }
+	a.MoveThroughJointPositionsFunc = func(_ context.Context, positions [][]referenceframe.Input, _ *arm.MoveOptions, _ map[string]any) error {
+		moves = append(moves, positions)
+		current = positions[len(positions)-1]
+		return nil
+	}
+	type at struct{ z, theta float64 }
+	poses := map[string]at{
+		poseCleanerHover:     {228.681, -177.135},
+		poseCleanerMidHover:  {228.681, midTheta},
+		poseCleanerFlipHover: {228.681, 2.8631},
+		poseCleanerApproach:  {128.661, 2.8631},
+		poseCleanerPress:     {93.661, 2.8631},
+	}
+	sw := inject.NewSwitch("shaker-cleaner")
+	sw.DoFunc = func(_ context.Context, cmd map[string]any) (map[string]any, error) {
+		p := poses[cmd["get_pose_by_name"].(string)]
+		return map[string]any{
+			"x": -278.114, "y": -268.797, "z": p.z, "o_x": 0.0, "o_y": -1.0, "o_z": 0.0, "theta": p.theta,
+			"component_name": "arm", "reference_frame": "world",
+		}, nil
+	}
+	b := &bartender{cfg: &Config{ArmName: "arm", GripperName: "gripper"}, fsSvc: fsSvc, arm: a, logger: logging.NewTestLogger(t)}
+	test.That(t, b.attachHeld(context.Background(), &HeldObjectGeometry{Type: "cylinder", RadiusMM: 38, LengthMM: 166, ZOffsetMM: -35.93}), test.ShouldBeNil)
+	return b, sw, &moves
+}
+
+// checkFlipStaysOnOneSide walks every move after the carry to cleaner-hover and checks the shaker's top
+// only ever leans toward side along world X, and that the four turns of the flip happen in place.
+func checkFlipStaysOnOneSide(t *testing.T, b *bartender, moves [][][]referenceframe.Input, side float64) {
+	t.Helper()
+	test.That(t, len(moves), test.ShouldEqual, 9)
+	fs, inputs, err := b.currentInputs(context.Background())
+	test.That(t, err, test.ShouldBeNil)
+	worldPose := func(frame string, joints []referenceframe.Input) spatialmath.Pose {
+		inputs[b.cfg.ArmName] = joints
+		tf, err := fs.Transform(inputs.ToLinearInputs(), referenceframe.NewZeroPoseInFrame(frame), referenceframe.World)
+		test.That(t, err, test.ShouldBeNil)
+		return tf.(*referenceframe.PoseInFrame).Pose()
+	}
+	hover := worldPose(b.cfg.ArmName, moves[0][len(moves[0])-1]).Point()
+	turns := map[int]bool{1: true, 2: true, 7: true, 8: true}
+	mostLean := 0.0
+	for i, move := range moves[1:] {
+		for s := 1; s < len(move); s++ {
+			for k := 0; k <= 10; k++ {
+				joints := make([]referenceframe.Input, len(move[s]))
+				for j := range joints {
+					joints[j] = move[s-1][j] + (move[s][j]-move[s-1][j])*float64(k)/10
+				}
+				lean := worldPose(heldObjectFrameName, joints).Orientation().OrientationVectorRadians().Vector().X * side
+				test.That(t, lean, test.ShouldBeGreaterThan, -0.15)
+				mostLean = max(mostLean, lean)
+				if turns[i+1] {
+					test.That(t, worldPose(b.cfg.ArmName, joints).Point().Sub(hover).Norm(), test.ShouldBeLessThan, 2)
+				}
+			}
+		}
+	}
+	test.That(t, mostLean, test.ShouldBeGreaterThan, 0.99)
+}
+
+func TestCleanerFlipTurnsTheSideCleanerMidHoverPoints(t *testing.T) {
+	b, sw, moves := cleanerFlipBartender(t, -90)
+	test.That(t, b.cleanHeldShaker(context.Background(), sw, cleanShakerRequest{}), test.ShouldBeNil)
+	checkFlipStaysOnOneSide(t, b, *moves, -1)
+}
+
+// The machine's flip on 2026-12-18, when cleaner-mid-hover pointed the other way: from where the carry
+// naturally arrives, the second turn would take the last joint past its limit, and the planner rolled
+// the shaker 273° back the long way instead. Held to the direct turn, that fails to plan, and the
+// sequence backtracks to arrive at cleaner-hover in a configuration the whole flip fits in.
+func TestCleanerFlipBacktracksWhenAJointLimitBlocksTheTurn(t *testing.T) {
+	b, sw, moves := cleanerFlipBartender(t, 90)
+	test.That(t, b.cleanHeldShaker(context.Background(), sw, cleanShakerRequest{}), test.ShouldBeNil)
+	checkFlipStaysOnOneSide(t, b, *moves, 1)
+	carry := (*moves)[0]
+	naturalArrival := degsToInputs([]float64{-147.263, -38.032, -30.174, 122.491, -94.24, -183.757})
+	test.That(t, referenceframe.InputsLinfDistance(carry[len(carry)-1], naturalArrival), test.ShouldBeGreaterThan, 1)
 }
