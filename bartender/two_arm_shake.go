@@ -410,10 +410,19 @@ func (b *bartender) shakeSeatedPose(ctx context.Context) (spatialmath.Pose, erro
 	return spatialmath.Compose(arm1World, off), nil
 }
 
-// shakeMatedAllowed allows the held brew-shaker and the arm-2-held cap to touch (they do,
-// by design, through the entire mated phase).
+// shakeMatedAllowed covers the collisions that are intentional through the mated phase: the
+// two held shakers touch (by design), and because arm-2 holds a full shaker (not just a cap),
+// arm-2's claws wrap right next to arm-1's shaker — symmetric the other direction too.
 func (b *bartender) shakeMatedAllowed() []AllowedCollision {
-	return []AllowedCollision{{Frame1: heldObjectFrameName, Frame2: arm2HeldObjectFrameName}}
+	return []AllowedCollision{
+		{Frame1: heldObjectFrameName, Frame2: arm2HeldObjectFrameName},
+		{Frame1: "claws-middle-2", Frame2: heldObjectFrameName},
+		{Frame1: b.cfg.Arm2GripperName + ":claws", Frame2: heldObjectFrameName},
+		{Frame1: b.cfg.Arm2GripperName + ":case-gripper", Frame2: heldObjectFrameName},
+		{Frame1: "claws-middle", Frame2: arm2HeldObjectFrameName},
+		{Frame1: b.cfg.GripperName + ":claws", Frame2: arm2HeldObjectFrameName},
+		{Frame1: b.cfg.GripperName + ":case-gripper", Frame2: arm2HeldObjectFrameName},
+	}
 }
 
 func shakeLift(p spatialmath.Pose, deltaZ float64) spatialmath.Pose {
