@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/golang/geo/r3"
 	toggleswitch "go.viam.com/rdk/components/switch"
@@ -355,6 +356,13 @@ func (b *bartender) shakeStrokes(ctx context.Context, cycles int) error {
 	// stroke speeds where the arm overshoots/undershoots the planned stroke endpoint by more
 	// than the 0.01 rad tolerance.
 	runStroke := func(label string, goal referenceframe.FrameSystemPoses) error {
+		// Wait for the arm to physically settle before snapshotting joints — multiarm.Move
+		// returns at trajectory-time's end but the arm's servo loop may still be catching up,
+		// so inputsNow captured too early won't match arm position by the time planning
+		// finishes and multiarm.Move checks the trajectory-start tolerance.
+		if err := sleepCtx(ctx, 150*time.Millisecond); err != nil {
+			return fmt.Errorf("settle before %s: %w", label, err)
+		}
 		_, inputsNow, err := b.currentInputs(ctx)
 		if err != nil {
 			return fmt.Errorf("plan %s: current inputs: %w", label, err)
