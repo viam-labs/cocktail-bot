@@ -140,13 +140,10 @@ func (b *bartender) makeCocktail(ctx context.Context, plan drinkPlan) error {
 
 	// Every drink made in the shaker gets served, including stirred ones.
 	if shaker {
-		// strain leaves the shaker held with the strainer on and mix ends
-		// still holding the shaker above the mixer, so in both cases
-		// pourFromShaker gets a shaker already in the gripper. Only when
-		// neither ran (ice-only or stirred drinks) is the shaker still sitting
-		// at shaker-home with contents, and only then do we go pick it up
-		// before serving.
-		if !mixed && !strained {
+		// mix leaves the shaker held; strain used to pick it up for stirred+strained
+		// recipes, but the two-arm strainer path skips strain, so the only reliable
+		// invariant is "pick up if arm-1 isn't already holding it."
+		if b.heldGeomFrame == nil {
 			shakerSw, err := b.findSwitch(d.ShakerSource)
 			if err != nil {
 				return fmt.Errorf("shaker source switch %q: %w", d.ShakerSource, err)
