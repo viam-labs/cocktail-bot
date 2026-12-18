@@ -17,6 +17,7 @@ import (
 const (
 	poseShakeMount    = "mount"
 	poseArm2ShakeHome = "home"
+	poseArm2ShakeGrab = "grab"
 )
 
 // twoArmShake runs the full two-arm shake sequence end-to-end, assuming arm-1 already holds
@@ -44,6 +45,9 @@ func (b *bartender) twoArmShake(ctx context.Context, cyclesOverride int) error {
 		cycles = cyclesOverride
 	}
 
+	if err := b.shakeArm2PickupCap(ctx); err != nil {
+		return err
+	}
 	if err := b.shakeArm1ToMount(ctx); err != nil {
 		return err
 	}
@@ -53,7 +57,63 @@ func (b *bartender) twoArmShake(ctx context.Context, cyclesOverride int) error {
 	if err := b.shakeStrokes(ctx, cycles); err != nil {
 		return err
 	}
-	return b.shakeArm2OffAndHome(ctx)
+	if err := b.shakeArm2OffAndHome(ctx); err != nil {
+		return err
+	}
+	return b.shakeArm2ReturnCap(ctx)
+}
+
+// shakeArm2PickupCap is the "arm-2 picks up its cap-shaker" step. No-op if the arm2-shake
+// switcher has no "grab" pose — lets this live alongside existing dry-run flows that assume
+// arm-2 starts with the cap already in-hand. Virtual attach stays as-is (reconfigure-time).
+func (b *bartender) shakeArm2PickupCap(ctx context.Context) error {
+	sw, err := b.findSwitch(b.cfg.TwoArmShake.Arm2ShakeSwitchName)
+	if err != nil {
+		return err
+	}
+	pd, err := fetchOptionalPose(ctx, sw, poseArm2ShakeGrab)
+	if err != nil {
+		return err
+	}
+	if pd == nil {
+		return nil
+	}
+	if b.arm2Gripper == nil {
+		return errors.New("shakeArm2PickupCap: arm2_gripper_name not configured")
+	}
+	if _, err := b.strainerArmToPose(ctx, sw, poseArm2ShakeGrab); err != nil {
+		return fmt.Errorf("arm-2 to %s: %w", poseArm2ShakeGrab, err)
+	}
+	if _, err := b.arm2Gripper.Grab(ctx, nil); err != nil {
+		return fmt.Errorf("arm-2 grab cap-shaker: %w", err)
+	}
+	return nil
+}
+
+// shakeArm2ReturnCap is the reverse of pickup: back to the grab pose, open the gripper.
+// Also no-op if the grab pose isn't configured.
+func (b *bartender) shakeArm2ReturnCap(ctx context.Context) error {
+	sw, err := b.findSwitch(b.cfg.TwoArmShake.Arm2ShakeSwitchName)
+	if err != nil {
+		return err
+	}
+	pd, err := fetchOptionalPose(ctx, sw, poseArm2ShakeGrab)
+	if err != nil {
+		return err
+	}
+	if pd == nil {
+		return nil
+	}
+	if b.arm2Gripper == nil {
+		return errors.New("shakeArm2ReturnCap: arm2_gripper_name not configured")
+	}
+	if _, err := b.strainerArmToPose(ctx, sw, poseArm2ShakeGrab); err != nil {
+		return fmt.Errorf("arm-2 to %s: %w", poseArm2ShakeGrab, err)
+	}
+	if err := b.arm2Gripper.Open(ctx, nil); err != nil {
+		return fmt.Errorf("arm-2 release cap-shaker: %w", err)
+	}
+	return nil
 }
 
 // shakeArm1ToMount carries the held shaker to the shake-mount pose.
