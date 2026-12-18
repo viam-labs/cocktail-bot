@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/golang/geo/r3"
 	toggleswitch "go.viam.com/rdk/components/switch"
@@ -341,34 +340,6 @@ func (b *bartender) shakeStrokes(ctx context.Context, cycles int) error {
 		baseCs = b.withAllowedCollisions(baseCs, heldAllowed)
 	}
 
-	buildReq := func(goal referenceframe.FrameSystemPoses) *armplanning.PlanRequest {
-		return &armplanning.PlanRequest{
-			FrameSystem: fs,
-			StartState:  armplanning.NewPlanState(nil, fsInputs),
-			Goals:       []*armplanning.PlanState{armplanning.NewPlanState(goal, nil)},
-			Constraints: baseCs,
-		}
-	}
-
-	start := time.Now()
-	reqs := []*armplanning.PlanRequest{buildReq(upGoal), buildReq(downGoal)}
-	plans, _, err := armplanning.PlanMotionSequence(ctx, b.logger, reqs, &armplanning.SequenceOptions{BacktrackBranchFactor: 1})
-	for i, req := range reqs {
-		var p motionplan.Plan
-		if i < len(plans) {
-			p = plans[i]
-		}
-		label := "shake:stroke-up"
-		if i == 1 {
-			label = "shake:stroke-down"
-		}
-		b.savePlan(ctx, req, p, label)
-	}
-	if err != nil {
-		return fmt.Errorf("plan shake strokes: %w", err)
-	}
-	b.logger.Infof("planned shake strokes (up+down) in %s", time.Since(start).Round(time.Millisecond))
-
 	members := []multiarm.Member{
 		{Arm: b.arm, Name: b.cfg.ArmName},
 		{Arm: b.arm2, Name: b.cfg.Arm2Name},
@@ -379,12 +350,42 @@ func (b *bartender) shakeStrokes(ctx context.Context, cycles int) error {
 		MaxAccRadPerSec2: degsPerSecToRad(b.cfg.strokeAccDegsPerSec2()),
 	}
 
-	for i := 0; i < cycles; i++ {
-		if _, err := multiarm.Move(ctx, b.logger, fs, members, mcfg, plans[0].Trajectory()); err != nil {
-			return fmt.Errorf("stroke %d/%d up: %w", i+1, cycles, err)
+	// Each stroke is re-planned from the arm's live joint state, so settling error from the
+	// previous stroke doesn't trip multiarm.Move's start-state check — essential for higher
+	// stroke speeds where the arm overshoots/undershoots the planned stroke endpoint by more
+	// than the 0.01 rad tolerance.
+	runStroke := func(label string, goal referenceframe.FrameSystemPoses) error {
+		_, inputsNow, err := b.currentInputs(ctx)
+		if err != nil {
+			return fmt.Errorf("plan %s: current inputs: %w", label, err)
 		}
-		if _, err := multiarm.Move(ctx, b.logger, fs, members, mcfg, plans[1].Trajectory()); err != nil {
-			return fmt.Errorf("stroke %d/%d down: %w", i+1, cycles, err)
+		req := &armplanning.PlanRequest{
+			FrameSystem: fs,
+			StartState:  armplanning.NewPlanState(nil, inputsNow),
+			Goals:       []*armplanning.PlanState{armplanning.NewPlanState(goal, nil)},
+			Constraints: baseCs,
+		}
+		plans, _, perr := armplanning.PlanMotionSequence(ctx, b.logger, []*armplanning.PlanRequest{req}, &armplanning.SequenceOptions{BacktrackBranchFactor: 1})
+		var plan motionplan.Plan
+		if len(plans) > 0 {
+			plan = plans[0]
+		}
+		b.savePlan(ctx, req, plan, label)
+		if perr != nil {
+			return fmt.Errorf("plan %s: %w", label, perr)
+		}
+		if _, err := multiarm.Move(ctx, b.logger, fs, members, mcfg, plan.Trajectory()); err != nil {
+			return fmt.Errorf("execute %s: %w", label, err)
+		}
+		return nil
+	}
+
+	for i := 0; i < cycles; i++ {
+		if err := runStroke(fmt.Sprintf("shake:stroke-%d-up", i+1), upGoal); err != nil {
+			return err
+		}
+		if err := runStroke(fmt.Sprintf("shake:stroke-%d-down", i+1), downGoal); err != nil {
+			return err
 		}
 	}
 	b.logger.Infof("shake complete: %d cycles", cycles)
