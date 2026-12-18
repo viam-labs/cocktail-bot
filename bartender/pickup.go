@@ -6,6 +6,7 @@ import (
 	"time"
 
 	toggleswitch "go.viam.com/rdk/components/switch"
+	"go.viam.com/rdk/referenceframe"
 )
 
 const (
@@ -98,43 +99,144 @@ func (b *bartender) bottleSpotAllowed(name string, extra []AllowedCollision) []A
 	return append(allowed, extra...)
 }
 
+// pickupBottleAt picks up the bottle at sw and leaves it held at sw's carry-hover.
 func (b *bartender) pickupBottleAt(ctx context.Context, bottleSw toggleswitch.Switch, extra []AllowedCollision) error {
-	name := bottleSw.Name().ShortName()
-	allowed := b.bottleSpotAllowed(name, extra)
-	// Sequence hover+grab so the planner backtracks: hover's IK branch has to
-	// be one from which linear-grab still descends.
-	hover, err := b.poseSwitchMove(ctx, bottleSw, poseHover, allowed, nil)
-	if err != nil {
-		return fmt.Errorf("fetch hover %s: %w", name, err)
-	}
-	grab, err := b.linearSwitchMove(ctx, bottleSw, poseGrab, allowed, nil)
-	if err != nil {
-		return fmt.Errorf("fetch grab %s: %w", name, err)
-	}
-	plans, err := b.planPoseSequence(ctx, "pickup:"+name, []seqMove{hover, grab})
+	steps, err := b.pickupSteps(ctx, bottleSw, extra)
 	if err != nil {
 		return err
 	}
-	if err := b.executePlan(ctx, plans[0], hover.opts, hover.label); err != nil {
-		return fmt.Errorf("hover %s: %w", name, err)
+	return b.runBottleSteps(ctx, "pickup:"+bottleSw.Name().ShortName(), steps)
+}
+
+// transferBottle picks up the bottle at from and sets it down at to, planned as one sequence: how
+// the arm takes hold of the bottle decides whether it can still set it down, so the planner
+// backtracks over the whole trip.
+func (b *bartender) transferBottle(ctx context.Context, fromSw toggleswitch.Switch, fromExtra []AllowedCollision, toSw toggleswitch.Switch, toExtra []AllowedCollision) error {
+	pickup, err := b.pickupSteps(ctx, fromSw, fromExtra)
+	if err != nil {
+		return err
 	}
-	if err := b.gripperOpen(ctx); err != nil {
-		return fmt.Errorf("open gripper: %w", err)
+	setDown, err := b.setDownSteps(ctx, toSw, toExtra, pickup[len(pickup)-1].move.holding)
+	if err != nil {
+		return err
 	}
-	if err := b.executePlan(ctx, plans[1], grab.opts, grab.label); err != nil {
-		return fmt.Errorf("linear-grab %s: %w", name, err)
+	label := "transfer:" + fromSw.Name().ShortName() + ":" + toSw.Name().ShortName()
+	return b.runBottleSteps(ctx, label, append(pickup, setDown...))
+}
+
+// bottleStep is one move of a bottle's trip and what the gripper does once the arm gets there.
+type bottleStep struct {
+	move  seqMove
+	what  string
+	after func(context.Context) error
+}
+
+// pickupSteps open the gripper over the bottle at sw, close it around the bottle and lift it to
+// sw's carry-hover.
+func (b *bartender) pickupSteps(ctx context.Context, sw toggleswitch.Switch, extra []AllowedCollision) ([]bottleStep, error) {
+	name := sw.Name().ShortName()
+	allowed := b.bottleSpotAllowed(name, extra)
+	hover, err := b.poseSwitchMove(ctx, sw, poseHover, allowed, nil)
+	if err != nil {
+		return nil, fmt.Errorf("fetch hover %s: %w", name, err)
 	}
-	if _, err := b.gripper.Grab(ctx, nil); err != nil {
-		return fmt.Errorf("close gripper on %s: %w", name, err)
+	grab, err := b.linearSwitchMove(ctx, sw, poseGrab, allowed, nil)
+	if err != nil {
+		return nil, fmt.Errorf("fetch grab %s: %w", name, err)
 	}
-	if err := b.attachHeld(ctx, b.cfg.HeldBottleGeometry); err != nil {
-		return fmt.Errorf("attach held bottle: %w", err)
+	lift, err := b.linearCarrySwitchMove(ctx, sw, poseLift, allowed, nil)
+	if err != nil {
+		return nil, fmt.Errorf("fetch lift %s: %w", name, err)
 	}
-	if _, err := b.linearCarryToPose(ctx, bottleSw, poseLift, allowed...); err != nil {
-		return fmt.Errorf("linear-lift %s: %w", name, err)
+	carryHover, err := b.linearCarrySwitchMove(ctx, sw, poseCarryHover, allowed, nil)
+	if err != nil {
+		return nil, fmt.Errorf("fetch carry-hover %s: %w", name, err)
 	}
-	if _, err := b.linearCarryToPose(ctx, bottleSw, poseCarryHover, allowed...); err != nil {
-		return fmt.Errorf("carry-hover %s: %w", name, err)
+	held, err := b.heldFrameAfter(ctx, grab.pd, b.cfg.HeldBottleGeometry)
+	if err != nil {
+		return nil, fmt.Errorf("held bottle at %s grab: %w", name, err)
+	}
+	lift.holding, carryHover.holding = held, held
+	open := func(ctx context.Context) error {
+		if err := b.gripperOpen(ctx); err != nil {
+			return fmt.Errorf("open gripper: %w", err)
+		}
+		return nil
+	}
+	closeOnBottle := func(ctx context.Context) error {
+		if _, err := b.gripper.Grab(ctx, nil); err != nil {
+			return fmt.Errorf("close gripper on %s: %w", name, err)
+		}
+		if err := b.attachHeld(ctx, b.cfg.HeldBottleGeometry); err != nil {
+			return fmt.Errorf("attach held bottle: %w", err)
+		}
+		return nil
+	}
+	return []bottleStep{
+		{move: hover, what: "hover " + name, after: open},
+		{move: grab, what: "linear-grab " + name, after: closeOnBottle},
+		{move: lift, what: "linear-lift " + name},
+		{move: carryHover, what: "carry-hover " + name},
+	}, nil
+}
+
+// setDownSteps carry a bottle held as held to sw's carry-hover, lower it into sw, let go and back
+// the empty gripper out to sw's hover.
+func (b *bartender) setDownSteps(ctx context.Context, sw toggleswitch.Switch, extra []AllowedCollision, held referenceframe.Frame) ([]bottleStep, error) {
+	name := sw.Name().ShortName()
+	allowed := b.bottleSpotAllowed(name, extra)
+	carryHover, err := b.carryHeldLevelSwitchMove(ctx, sw, poseCarryHover, allowed, nil)
+	if err != nil {
+		return nil, fmt.Errorf("fetch carry-hover %s: %w", name, err)
+	}
+	lift, err := b.linearCarrySwitchMove(ctx, sw, poseLift, allowed, nil)
+	if err != nil {
+		return nil, fmt.Errorf("fetch lift %s: %w", name, err)
+	}
+	grab, err := b.linearCarrySwitchMove(ctx, sw, poseGrab, allowed, nil)
+	if err != nil {
+		return nil, fmt.Errorf("fetch grab %s: %w", name, err)
+	}
+	retreat, err := b.linearSwitchMove(ctx, sw, poseHover, allowed, nil)
+	if err != nil {
+		return nil, fmt.Errorf("fetch hover %s: %w", name, err)
+	}
+	carryHover.holding, lift.holding, grab.holding, retreat.holding = held, held, held, nil
+	release := func(ctx context.Context) error {
+		if err := b.gripperOpen(ctx); err != nil {
+			return fmt.Errorf("release gripper: %w", err)
+		}
+		return nil
+	}
+	return []bottleStep{
+		{move: carryHover, what: "carry back to " + name + " carry-hover"},
+		{move: lift, what: "linear-over " + name},
+		{move: grab, what: "linear-return " + name, after: release},
+		{move: retreat, what: "linear-retreat " + name},
+	}, nil
+}
+
+// runBottleSteps plans steps as one sequence, so the planner backtracks across all of them, then
+// runs them.
+func (b *bartender) runBottleSteps(ctx context.Context, label string, steps []bottleStep) error {
+	moves := make([]seqMove, len(steps))
+	for i, s := range steps {
+		moves[i] = s.move
+	}
+	plans, err := b.planPoseSequence(ctx, label, moves)
+	if err != nil {
+		return err
+	}
+	for i, s := range steps {
+		if err := b.executePlan(ctx, plans[i], s.move.opts, s.move.label); err != nil {
+			return fmt.Errorf("%s: %w", s.what, err)
+		}
+		if s.after == nil {
+			continue
+		}
+		if err := s.after(ctx); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -289,25 +391,13 @@ func (b *bartender) returnBottle(ctx context.Context, bottleSw toggleswitch.Swit
 	return nil
 }
 
+// returnBottleAt sets the held bottle down at sw and backs the empty gripper out to sw's hover.
 func (b *bartender) returnBottleAt(ctx context.Context, bottleSw toggleswitch.Switch, extra []AllowedCollision) error {
-	name := bottleSw.Name().ShortName()
-	allowed := b.bottleSpotAllowed(name, extra)
-	if _, err := b.carryHeldLevel(ctx, bottleSw, poseCarryHover, allowed...); err != nil {
-		return fmt.Errorf("carry back to %s carry-hover: %w", name, err)
+	steps, err := b.setDownSteps(ctx, bottleSw, extra, b.heldGeomFrame)
+	if err != nil {
+		return err
 	}
-	if _, err := b.linearCarryToPose(ctx, bottleSw, poseLift, allowed...); err != nil {
-		return fmt.Errorf("linear-over %s: %w", name, err)
-	}
-	if _, err := b.linearCarryToPose(ctx, bottleSw, poseGrab, allowed...); err != nil {
-		return fmt.Errorf("linear-return %s: %w", name, err)
-	}
-	if err := b.gripperOpen(ctx); err != nil {
-		return fmt.Errorf("release gripper: %w", err)
-	}
-	if _, err := b.linearMoveToPose(ctx, bottleSw, poseHover, allowed...); err != nil {
-		return fmt.Errorf("linear-retreat %s: %w", name, err)
-	}
-	return nil
+	return b.runBottleSteps(ctx, "return:"+bottleSw.Name().ShortName(), steps)
 }
 
 // blockerForTarget returns the slot name declared via blocked_by on the
@@ -346,11 +436,8 @@ func (b *bartender) shuffleBlockerToParking(ctx context.Context, blockerName str
 	if err != nil {
 		return fmt.Errorf("find parking switch %q: %w", b.cfg.ParkingSwitchName, err)
 	}
-	if err := b.pickupBottleAt(ctx, blockerSw, nil); err != nil {
-		return fmt.Errorf("pickup blocker %s: %w", blockerName, err)
-	}
-	if err := b.returnBottleAt(ctx, parkingSw, nil); err != nil {
-		return fmt.Errorf("park blocker at %s: %w", b.cfg.ParkingSwitchName, err)
+	if err := b.transferBottle(ctx, blockerSw, nil, parkingSw, nil); err != nil {
+		return fmt.Errorf("park blocker %s at %s: %w", blockerName, b.cfg.ParkingSwitchName, err)
 	}
 	parkingGrab, err := fetchPose(ctx, parkingSw, poseGrab)
 	if err != nil {
@@ -372,11 +459,8 @@ func (b *bartender) shuffleBlockerFromParking(ctx context.Context, parkingSw tog
 		return fmt.Errorf("find blocker switch %q: %w", blockerName, err)
 	}
 	b.detachParked()
-	if err := b.pickupBottleAt(ctx, parkingSw, nil); err != nil {
-		return fmt.Errorf("pickup blocker from parking: %w", err)
-	}
-	if err := b.returnBottleAt(ctx, blockerSw, nil); err != nil {
-		return fmt.Errorf("return blocker to %s: %w", blockerName, err)
+	if err := b.transferBottle(ctx, parkingSw, nil, blockerSw, nil); err != nil {
+		return fmt.Errorf("return blocker from parking to %s: %w", blockerName, err)
 	}
 	return nil
 }

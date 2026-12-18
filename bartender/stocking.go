@@ -19,10 +19,7 @@ func (b *bartender) stockBottle(ctx context.Context, slotName string) error {
 	if err != nil {
 		return err
 	}
-	if err := b.pickupBottleAt(ctx, loadingSw, nil); err != nil {
-		return fmt.Errorf("pickup from loading spot: %w", err)
-	}
-	if err := b.returnBottleAt(ctx, slotSw, slotExtra); err != nil {
+	if err := b.transferBottle(ctx, loadingSw, nil, slotSw, slotExtra); err != nil {
 		return err
 	}
 	return b.restoreBlocker(ctx, parkedBlocker)
@@ -40,11 +37,8 @@ func (b *bartender) retrieveBottle(ctx context.Context, slotName string) error {
 	if err != nil {
 		return err
 	}
-	if err := b.pickupBottleAt(ctx, slotSw, slotExtra); err != nil {
+	if err := b.transferBottle(ctx, slotSw, slotExtra, loadingSw, nil); err != nil {
 		return err
-	}
-	if err := b.returnBottleAt(ctx, loadingSw, nil); err != nil {
-		return fmt.Errorf("return to loading spot: %w", err)
 	}
 	return b.restoreBlocker(ctx, parkedBlocker)
 }
@@ -86,10 +80,7 @@ func (b *bartender) moveBottle(ctx context.Context, fromName, toName string) err
 			return fmt.Errorf("shuffle blocker aside: %w", err)
 		}
 	}
-	if err := b.pickupBottleAt(ctx, fromSw, fromExtra); err != nil {
-		return err
-	}
-	if err := b.returnBottleAt(ctx, toSw, toExtra); err != nil {
+	if err := b.transferBottle(ctx, fromSw, fromExtra, toSw, toExtra); err != nil {
 		return err
 	}
 	return b.restoreBlocker(ctx, parkedBlocker)
