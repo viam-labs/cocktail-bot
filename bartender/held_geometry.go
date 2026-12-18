@@ -119,15 +119,38 @@ func (b *bartender) attachParked(gripPoint r3.Vector) error {
 }
 
 // gripPointAtPose is where the claws close when pd's component reaches pd.
-// Poses usually target the arm's flange, which sits a tool length short of the bottle.
 func (b *bartender) gripPointAtPose(ctx context.Context, pd *poseData) (r3.Vector, error) {
-	pd, err := b.cartesianPose(ctx, pd)
+	grip, err := b.frameAtPose(ctx, pd, gripPointFrameName)
 	if err != nil {
 		return r3.Vector{}, err
 	}
+	return grip.Point(), nil
+}
+
+// heldFrameAfter is the frame attachHeld builds for g once the claws close with pd's component at pd, for planning
+// the moves that carry an object before the arm has picked it up.
+func (b *bartender) heldFrameAfter(ctx context.Context, pd *poseData, g *HeldObjectGeometry) (referenceframe.Frame, error) {
+	if g == nil {
+		return nil, nil
+	}
+	gripper, err := b.frameAtPose(ctx, pd, b.cfg.GripperName)
+	if err != nil {
+		return nil, err
+	}
+	return buildHeldObjectFrame(g, worldUpIn(gripper))
+}
+
+// frameAtPose is where frame, riding on pd's component, sits in the world once that component reaches pd.
+// Poses usually target the arm's flange, which sits a tool length short of the bottle. Without a grip-point
+// frame, the gripper stands in for it.
+func (b *bartender) frameAtPose(ctx context.Context, pd *poseData, frame string) (spatialmath.Pose, error) {
+	pd, err := b.cartesianPose(ctx, pd)
+	if err != nil {
+		return nil, err
+	}
 	fs, fsInputs, err := b.currentInputs(ctx)
 	if err != nil {
-		return r3.Vector{}, err
+		return nil, err
 	}
 	li := fsInputs.ToLinearInputs()
 	worldPose := func(frame string, pose spatialmath.Pose) (spatialmath.Pose, error) {
@@ -141,23 +164,27 @@ func (b *bartender) gripPointAtPose(ctx context.Context, pd *poseData) (r3.Vecto
 	if componentName == "" {
 		componentName = b.cfg.ArmName
 	}
-	gripFrame := gripPointFrameName
-	if fs.Frame(gripFrame) == nil {
-		gripFrame = b.cfg.GripperName
+	if frame == gripPointFrameName && fs.Frame(frame) == nil {
+		frame = b.cfg.GripperName
 	}
 	goal, err := worldPose(pd.refFrame, pd.pose)
 	if err != nil {
-		return r3.Vector{}, err
+		return nil, err
 	}
 	component, err := worldPose(componentName, spatialmath.NewZeroPose())
 	if err != nil {
-		return r3.Vector{}, err
+		return nil, err
 	}
-	grip, err := worldPose(gripFrame, spatialmath.NewZeroPose())
+	now, err := worldPose(frame, spatialmath.NewZeroPose())
 	if err != nil {
-		return r3.Vector{}, err
+		return nil, err
 	}
-	return spatialmath.Compose(goal, spatialmath.PoseBetween(component, grip)).Point(), nil
+	return spatialmath.Compose(goal, spatialmath.PoseBetween(component, now)), nil
+}
+
+// worldUpIn is the rotation, inside a frame at pose, that points a child frame's +Z along world +Z.
+func worldUpIn(pose spatialmath.Pose) spatialmath.Orientation {
+	return spatialmath.PoseBetween(pose, spatialmath.NewZeroPose()).Orientation()
 }
 
 func (b *bartender) detachParked() {
@@ -200,6 +227,5 @@ func (b *bartender) gripperOrientationInGripperFromWorldUp(ctx context.Context) 
 	if err != nil {
 		return nil, fmt.Errorf("transform gripper to world: %w", err)
 	}
-	gripperPose := gripperInWorld.(*referenceframe.PoseInFrame).Pose()
-	return spatialmath.PoseBetween(gripperPose, spatialmath.NewZeroPose()).Orientation(), nil
+	return worldUpIn(gripperInWorld.(*referenceframe.PoseInFrame).Pose()), nil
 }
