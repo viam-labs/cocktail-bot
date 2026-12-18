@@ -289,14 +289,14 @@ func (b *bartender) planMotion(ctx context.Context, req *armplanning.PlanRequest
 
 // freezeUnmovedArms pins each arm the request doesn't move at its start inputs. Left unfrozen,
 // the planner nudges the other arm out of the way in plans we never execute on it, and
-// backtracking spends its retries varying it.
-func (b *bartender) freezeUnmovedArms(req *armplanning.PlanRequest) {
+// backtracking spends its retries varying it. Arms in moved are never pinned.
+func (b *bartender) freezeUnmovedArms(req *armplanning.PlanRequest, moved ...string) {
 	if b.arm2 == nil || b.cfg.Arm2Name == "" {
 		return
 	}
 	var freeze []string
 	for _, name := range []string{b.cfg.ArmName, b.cfg.Arm2Name} {
-		if req.FrameSystem.Frame(name) != nil && !goalsMoveArm(req, name) {
+		if req.FrameSystem.Frame(name) != nil && !slices.Contains(moved, name) && !goalsMoveArm(req, name) {
 			freeze = append(freeze, name)
 		}
 	}
@@ -580,15 +580,24 @@ func (b *bartender) planPoseSequence(ctx context.Context, seqLabel string, moves
 	for i, mv := range moves {
 		var req *armplanning.PlanRequest
 		var berr error
-		if mv.held && b.heldGeomFrame != nil {
+		var moved []string
+		switch {
+		case len(mv.pd.jointPositionsDegs) > 0:
+			// nearest_turn is resolved against the arm's joints now, not where the sequence has it by then.
+			constraints := b.withAllowedCollisions(mv.constraints, b.poseAllowedCollisions(mv.pd))
+			constraints = b.withAllowedCollisions(constraints, b.armAndGripperVsHeldAllowed())
+			req, berr = b.buildJointRequest(fs, fsInputs, mv.pd, constraints)
+			// A later move starts where the one before ends, so matching the arm's joints now doesn't mean it stays put.
+			moved = []string{b.cfg.ArmName}
+		case mv.held && b.heldGeomFrame != nil:
 			req, berr = b.buildHeldRequest(fs, fsInputs, mv.pd, mv.constraints)
-		} else {
+		default:
 			req, berr = b.buildPoseRequest(fs, fsInputs, mv.pd, mv.constraints)
 		}
 		if berr != nil {
 			return nil, fmt.Errorf("build %s: %w", mv.label, berr)
 		}
-		b.freezeUnmovedArms(req)
+		b.freezeUnmovedArms(req, moved...)
 		reqs[i] = req
 	}
 	start := time.Now()
@@ -704,27 +713,9 @@ func (b *bartender) moveToJoints(ctx context.Context, pd *poseData, label string
 	if err != nil {
 		return 0, err
 	}
-	goal := b.jointGoalInputs(fs, fsInputs, pd)
-	// Works around an RDK v1.17 bug (CLAUDE.md, platform shortcomings): a joint goal's orientation
-	// constraints bound the arm's own frame and skip the held object. Going first to the held object's
-	// pose at those joints constrains only the held object; the joint goal then settles onto the exact
-	// joints, with the held object left out of it so it isn't skipped there either. Drop this once RDK
-	// lets a constraint name its frame.
-	var goals []*armplanning.PlanState
-	if b.heldGeomFrame != nil && constraints != nil && len(constraints.OrientationConstraint) > 0 {
-		heldAt, err := fs.Transform(goal.ToLinearInputs(), referenceframe.NewZeroPoseInFrame(heldObjectFrameName), referenceframe.World)
-		if err != nil {
-			return 0, fmt.Errorf("held object at %s: %w", label, err)
-		}
-		goals = append(goals, armplanning.NewPlanState(referenceframe.FrameSystemPoses{heldObjectFrameName: heldAt.(*referenceframe.PoseInFrame)}, nil))
-	}
-	delete(goal, heldObjectFrameName)
-	goals = append(goals, armplanning.NewPlanState(nil, goal))
-	req := &armplanning.PlanRequest{
-		FrameSystem: fs,
-		StartState:  armplanning.NewPlanState(nil, fsInputs),
-		Goals:       goals,
-		Constraints: constraints,
+	req, err := b.buildJointRequest(fs, fsInputs, pd, constraints)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", label, err)
 	}
 	plan, err := b.planMotion(ctx, req, label)
 	if err != nil {
@@ -738,6 +729,34 @@ func (b *bartender) moveToJoints(ctx context.Context, pd *poseData, label string
 		return 0, fmt.Errorf("execute %s: %w", label, err)
 	}
 	return time.Since(start).Round(time.Millisecond), nil
+}
+
+// buildJointRequest is moveToJoints's request-build half, shared with planPoseSequence. Unlike
+// buildPoseRequest it takes constraints as they are: the caller adds the pose's and the held object's
+// allowed collisions.
+func (b *bartender) buildJointRequest(fs *referenceframe.FrameSystem, fsInputs referenceframe.FrameSystemInputs, pd *poseData, constraints *motionplan.Constraints) (*armplanning.PlanRequest, error) {
+	goal := b.jointGoalInputs(fs, fsInputs, pd)
+	// Works around an RDK v1.17 bug (CLAUDE.md, platform shortcomings): a joint goal's orientation
+	// constraints bound the arm's own frame and skip the held object. Going first to the held object's
+	// pose at those joints constrains only the held object; the joint goal then settles onto the exact
+	// joints, with the held object left out of it so it isn't skipped there either. Drop this once RDK
+	// lets a constraint name its frame.
+	var goals []*armplanning.PlanState
+	if b.heldGeomFrame != nil && constraints != nil && len(constraints.OrientationConstraint) > 0 {
+		heldAt, err := fs.Transform(goal.ToLinearInputs(), referenceframe.NewZeroPoseInFrame(heldObjectFrameName), referenceframe.World)
+		if err != nil {
+			return nil, fmt.Errorf("held object at joint positions: %w", err)
+		}
+		goals = append(goals, armplanning.NewPlanState(referenceframe.FrameSystemPoses{heldObjectFrameName: heldAt.(*referenceframe.PoseInFrame)}, nil))
+	}
+	delete(goal, heldObjectFrameName)
+	goals = append(goals, armplanning.NewPlanState(nil, goal))
+	return &armplanning.PlanRequest{
+		FrameSystem: fs,
+		StartState:  armplanning.NewPlanState(nil, fsInputs),
+		Goals:       goals,
+		Constraints: constraints,
+	}, nil
 }
 
 // jointGoalInputs puts the arm at pd's joint positions. When pd allows it, each joint takes whichever

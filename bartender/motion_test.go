@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -403,7 +404,7 @@ func TestCarryToJointPoseEndsAtThoseJoints(t *testing.T) {
 // J6 rolls it upside down and back.
 func TestCarryToJointPoseKeepsASideHeldObjectLevel(t *testing.T) {
 	carryHeldShakerToJointPose(t, heldServeFrameSystem(t), &HeldObjectGeometry{Type: "cylinder", RadiusMM: 10, LengthMM: 50},
-		[]float64{0, -90, 90, 0, -90, -90}, []float64{0, -90, 90, 0, -90, 270}, true)
+		[]float64{0, -90, 90, 0, -90, -90}, []float64{0, -90, 90, 0, -90, 270}, true, carryLevelAlone)
 }
 
 // The machine's serve-approach (rocks glass) and cleaner-hover joints on 2026-11-19, when this carry failed
@@ -411,13 +412,39 @@ func TestCarryToJointPoseKeepsASideHeldObjectLevel(t *testing.T) {
 func TestCarryFromServeApproachToCleanerHover(t *testing.T) {
 	carryHeldShakerToJointPose(t, xarm850FrameSystem(t), &HeldObjectGeometry{Type: "cylinder", RadiusMM: 38, LengthMM: 166, ZOffsetMM: -35.93},
 		[]float64{-29.2129, -71.6603, -96.752, -116.2623, 100.6769, 23.2066},
-		[]float64{-67.9021, -34.6367, -24.5059, 26.5218, 96.0237, 7.0845}, false)
+		[]float64{-67.9021, -34.6367, -24.5059, 26.5218, 96.0237, 7.0845}, false, carryLevelAlone)
 }
 
-// carryHeldShakerToJointPose grabs the shaker upright at startDegs, carries it level to a joint-space pose at
-// poseDegs, and checks it ends at those joints without tilting past the no-spill tolerance. A refusal
-// passes only when mayRefuse, and only once the planner has searched.
-func carryHeldShakerToJointPose(t *testing.T, parts []*referenceframe.FrameSystemPart, shaker *HeldObjectGeometry, startDegs, poseDegs []float64, mayRefuse bool) {
+// The clean flow plans this carry as the first move of a sequence.
+func TestSequenceCarryFromServeApproachToCleanerHover(t *testing.T) {
+	carryHeldShakerToJointPose(t, xarm850FrameSystem(t), &HeldObjectGeometry{Type: "cylinder", RadiusMM: 38, LengthMM: 166, ZOffsetMM: -35.93},
+		[]float64{-29.2129, -71.6603, -96.752, -116.2623, 100.6769, 23.2066},
+		[]float64{-67.9021, -34.6367, -24.5059, 26.5218, 96.0237, 7.0845}, false, carryLevelInSequence)
+}
+
+func carryLevelAlone(ctx context.Context, b *bartender, sw *inject.Switch) error {
+	_, err := b.carryHeldLevel(ctx, sw, "cleaner-hover")
+	return err
+}
+
+func carryLevelInSequence(ctx context.Context, b *bartender, sw *inject.Switch) error {
+	mv, err := b.carryHeldLevelSwitchMove(ctx, sw, "cleaner-hover", nil, nil)
+	if err != nil {
+		return err
+	}
+	plans, err := b.planPoseSequence(ctx, "carry", []seqMove{mv})
+	if err != nil {
+		return err
+	}
+	return b.executePlan(ctx, plans[0], mv.opts, mv.label)
+}
+
+// carryHeldShakerToJointPose grabs the shaker upright at startDegs, carries it level with carry to a
+// joint-space pose at poseDegs, and checks it ends at those joints without tilting past the no-spill
+// tolerance. A refusal passes only when mayRefuse, and only once the planner has searched.
+func carryHeldShakerToJointPose(t *testing.T, parts []*referenceframe.FrameSystemPart, shaker *HeldObjectGeometry, startDegs, poseDegs []float64, mayRefuse bool,
+	carry func(context.Context, *bartender, *inject.Switch) error,
+) {
 	t.Helper()
 	b, sw, executed := jointPoseBartender(t, startDegs, poseDegs)
 	fsSvc := inject.NewFrameSystemService("fs")
@@ -440,7 +467,7 @@ func carryHeldShakerToJointPose(t *testing.T, parts []*referenceframe.FrameSyste
 
 	planCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	_, err = b.carryHeldLevel(planCtx, sw, "cleaner-hover")
+	err = carry(planCtx, b, sw)
 	if err != nil && mayRefuse {
 		test.That(t, planCtx.Err(), test.ShouldNotBeNil)
 		return
@@ -460,6 +487,77 @@ func carryHeldShakerToJointPose(t *testing.T, parts []*referenceframe.FrameSyste
 			test.That(t, upright.Angle(heldAxis(joints)).Degrees(), test.ShouldBeLessThan, defaultNoSpillOrientationToleranceDegs+5)
 		}
 		prev = next
+	}
+}
+
+// The cleaner flip on 2026-12-18, taught as poses, rolled the wrist 93° one way and 273° back, because the
+// planner picks the wrist turn for a pose. Here cleaner-mid-hover is taught the long way round from
+// cleaner-hover, where a pose would take the short way.
+func TestSequenceMovesEndAtJointPoses(t *testing.T) {
+	hover := []float64{-147.263, -38.032, -30.174, 122.491, -94.24, -183.757}
+	rolledTo := func(j6 float64) []float64 {
+		out := slices.Clone(hover)
+		out[5] = j6
+		return out
+	}
+	names := []string{"cleaner-mid-hover", "cleaner-flip-hover"}
+	taught := map[string][]float64{names[0]: rolledTo(83.378), names[1]: rolledTo(-3.757)}
+	b, sw, _ := jointPoseBartender(t, hover, nil)
+	fsSvc := inject.NewFrameSystemService("fs")
+	fsSvc.FrameSystemConfigFunc = func(context.Context) (*framesystem.Config, error) {
+		return &framesystem.Config{Parts: xarm850FrameSystem(t)}, nil
+	}
+	b.fsSvc = fsSvc
+	sw.DoFunc = func(_ context.Context, cmd map[string]any) (map[string]any, error) {
+		var joints []any
+		for _, d := range taught[cmd["get_pose_by_name"].(string)] {
+			joints = append(joints, d)
+		}
+		return map[string]any{"joint_positions_degs": joints, "component_name": "arm", "reference_frame": "world"}, nil
+	}
+	ctx := context.Background()
+
+	var moves []seqMove
+	for _, name := range names {
+		mv, err := b.poseSwitchMove(ctx, sw, name, nil, nil)
+		test.That(t, err, test.ShouldBeNil)
+		moves = append(moves, mv)
+	}
+	plans, err := b.planPoseSequence(ctx, "flip", moves)
+	test.That(t, err, test.ShouldBeNil)
+	for i, name := range names {
+		steps, err := plans[i].Trajectory().GetFrameInputs("arm")
+		test.That(t, err, test.ShouldBeNil)
+		for j, want := range degsToInputs(taught[name]) {
+			test.That(t, steps[len(steps)-1][j], test.ShouldAlmostEqual, want, 1e-6)
+		}
+	}
+}
+
+// Each later move of a sequence starts where the one before ended, not where the arm is when the
+// sequence is built, so a joint pose matching the arm's joints at build time still has to move it.
+func TestSequenceJointMoveBackToTheStartMovesTheArm(t *testing.T) {
+	a1Degs := []float64{10, -80, 90, -90, -90, 0}
+	a2Degs := []float64{-45, -45, 45, 0, 45, 90}
+	b := twoArmBartender(t, a1Degs, a2Degs)
+
+	plans, err := b.planPoseSequence(context.Background(), "seq", []seqMove{
+		{label: "away", pd: &poseData{jointPositionsDegs: []float64{10, -80, 90, -90, -90, 90}}},
+		{label: "back", pd: &poseData{jointPositionsDegs: a1Degs}},
+	})
+	test.That(t, err, test.ShouldBeNil)
+	back, err := plans[1].Trajectory().GetFrameInputs("arm-1")
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, back[0], test.ShouldNotResemble, degsToInputs(a1Degs))
+	for j, want := range degsToInputs(a1Degs) {
+		test.That(t, back[len(back)-1][j], test.ShouldAlmostEqual, want, 1e-6)
+	}
+	for _, p := range plans {
+		arm2Steps, err := p.Trajectory().GetFrameInputs("arm-2")
+		test.That(t, err, test.ShouldBeNil)
+		for _, step := range arm2Steps {
+			test.That(t, step, test.ShouldResemble, degsToInputs(a2Degs))
+		}
 	}
 }
 
