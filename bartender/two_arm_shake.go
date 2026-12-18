@@ -164,6 +164,9 @@ func (b *bartender) shakeArm2PickupCap(ctx context.Context) error {
 // gripper between hover and approach; attaches cap geometry after close; and uses a
 // level-carry seqMove for the final carry-hover move with the cap now in hand.
 func (b *bartender) shakeArm2PickupCapStaged(ctx context.Context, sw toggleswitch.Switch) error {
+	// Operator always physically swaps the strainer for the shaker before running the shake,
+	// so start from a clean slate: drop whatever (strainer) was virtually attached at init.
+	b.detachArm2HeldStrainer()
 	hover, err := b.poseSwitchMove(ctx, sw, poseArm2ShakeHover, nil, nil)
 	if err != nil {
 		return fmt.Errorf("fetch arm-2 %s: %w", poseArm2ShakeHover, err)
