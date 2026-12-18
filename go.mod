@@ -8,7 +8,7 @@ require (
 	github.com/spf13/cobra v1.10.2
 	go.uber.org/zap v1.28.0
 	go.viam.com/api v0.1.623
-	go.viam.com/rdk v1.20.1-0.20261216022641-2ab1e47bebb6
+	go.viam.com/rdk v1.20.1-0.20261218135559-f65166d9e385
 	go.viam.com/test v1.2.5
 	golang.org/x/sync v0.25.0
 )
