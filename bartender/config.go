@@ -183,6 +183,9 @@ type TwoArmShake struct {
 	// (-X + +Z), which looks more like a real bartender's shaking than pure vertical. Both
 	// arms shift equally so the RelativePoseConstraint stays satisfied. Default 0.
 	StrokeXShiftMM float64 `json:"stroke_x_shift_mm,omitempty"`
+	// StrokeYShiftMM is the same as StrokeXShiftMM but along world -Y (pulls the top of
+	// each stroke backward toward the arms). Composes with the X shift. Default 0.
+	StrokeYShiftMM float64 `json:"stroke_y_shift_mm,omitempty"`
 	// When true, the two_arm_shake flow uses the full arm-1-style staged pickup for arm-2:
 	// hover → open → approach → grab → close → attach → carry-hover (and reverse on return).
 	// Requires arm2-shake switcher to have hover/approach/grab/carry-hover poses. When true,
