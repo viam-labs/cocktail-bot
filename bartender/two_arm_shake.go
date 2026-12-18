@@ -49,6 +49,9 @@ func (b *bartender) twoArmShake(ctx context.Context, cyclesOverride int) error {
 		cycles = cyclesOverride
 	}
 
+	if err := b.shakeArm1GrabShaker(ctx); err != nil {
+		return err
+	}
 	if err := b.shakeArm2PickupCap(ctx); err != nil {
 		return err
 	}
@@ -64,7 +67,58 @@ func (b *bartender) twoArmShake(ctx context.Context, cyclesOverride int) error {
 	if err := b.shakeArm2OffAndHome(ctx); err != nil {
 		return err
 	}
-	return b.shakeArm2ReturnCap(ctx)
+	if err := b.shakeArm2ReturnCap(ctx); err != nil {
+		return err
+	}
+	return b.shakeArm1ReturnShaker(ctx)
+}
+
+// shakeArm1GrabShaker runs the arm-1 shaker pickup from the configured shaker_source. No-op if
+// arm-1 already holds the shaker (lets operators keep the previous two-step flow — grab_shaker
+// then two_arm_shake — working during the transition).
+func (b *bartender) shakeArm1GrabShaker(ctx context.Context) error {
+	if b.heldGeomFrame != nil {
+		return nil
+	}
+	station := b.shakerSourceStation()
+	if station == "" {
+		return errors.New("two_arm_shake: arm-1 not holding and recipe_defaults.shaker_source is unset; cannot auto-pickup")
+	}
+	sw, err := b.findSwitch(station)
+	if err != nil {
+		return fmt.Errorf("two_arm_shake: shaker source switch %q: %w", station, err)
+	}
+	if err := b.grabShakerAtHome(ctx, sw); err != nil {
+		return fmt.Errorf("two_arm_shake: arm-1 pickup from %s: %w", station, err)
+	}
+	return nil
+}
+
+// shakeArm1ReturnShaker is the reverse of shakeArm1GrabShaker. No-op if arm-1 isn't currently
+// holding (operator may have already taken it manually).
+func (b *bartender) shakeArm1ReturnShaker(ctx context.Context) error {
+	if b.heldGeomFrame == nil {
+		return nil
+	}
+	station := b.shakerSourceStation()
+	if station == "" {
+		return nil
+	}
+	sw, err := b.findSwitch(station)
+	if err != nil {
+		return fmt.Errorf("two_arm_shake: shaker source switch %q: %w", station, err)
+	}
+	if err := b.returnShakerHome(ctx, sw); err != nil {
+		return fmt.Errorf("two_arm_shake: arm-1 return to %s: %w", station, err)
+	}
+	return nil
+}
+
+func (b *bartender) shakerSourceStation() string {
+	if b.cfg.RecipeDefaults == nil {
+		return ""
+	}
+	return b.cfg.RecipeDefaults.ShakerSource
 }
 
 // shakeArm2PickupCap is the "arm-2 picks up its cap-shaker" step. No-op if the arm2-shake
