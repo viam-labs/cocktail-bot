@@ -142,12 +142,18 @@ func (b *bartender) shakerStrainerSeatedPose(ctx context.Context, approach *pose
 // arm2WorldPose wraps a world-frame pose as a poseData for arm-2, using the service's serve
 // speeds. For the per-glass strainer moves where we compute goals at runtime.
 func (b *bartender) arm2WorldPose(world spatialmath.Pose) *poseData {
+	return b.arm2WorldPoseAt(world, b.cfg.ServeVelDegsPerSec, b.cfg.ServeAccDegsPerSec2)
+}
+
+// arm2WorldPoseAt is arm2WorldPose with explicit vel/acc for callers that want to deviate
+// from serve speed (e.g. the two-arm shake's slower descent for the mating step).
+func (b *bartender) arm2WorldPoseAt(world spatialmath.Pose, vel, acc float64) *poseData {
 	return &poseData{
 		pose:           world,
 		refFrame:       referenceframe.World,
 		componentName:  b.cfg.Arm2Name,
-		velDegsPerSec:  b.cfg.ServeVelDegsPerSec,
-		accDegsPerSec2: b.cfg.ServeAccDegsPerSec2,
+		velDegsPerSec:  vel,
+		accDegsPerSec2: acc,
 	}
 }
 

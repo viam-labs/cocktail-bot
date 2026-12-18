@@ -234,7 +234,7 @@ func (b *bartender) shakeArm2CapOn(ctx context.Context) error {
 	}
 	lift := b.cfg.TwoArmShake.overMountLiftMM()
 	overPd := b.arm2WorldPose(shakeLift(seated, lift))
-	onPd := b.arm2WorldPose(seated)
+	onPd := b.arm2WorldPoseAt(seated, b.cfg.descentVelDegsPerSec(), b.cfg.descentAccDegsPerSec2())
 
 	if _, err := b.strainerArmMoveToResolvedPose(ctx, overPd, "shake:arm2:over-mount", nil, nil); err != nil {
 		return fmt.Errorf("arm-2 to over-mount: %w", err)

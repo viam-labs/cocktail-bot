@@ -173,6 +173,11 @@ type TwoArmShake struct {
 	// for the strainer pour). Bump cautiously — drift scales with speed.
 	StrokeVelDegsPerSec  float64 `json:"stroke_vel_degs_per_sec,omitempty"`
 	StrokeAccDegsPerSec2 float64 `json:"stroke_acc_degs_per_sec2,omitempty"`
+	// DescentVelDegsPerSec is the slow speed for the one arm-2 on-mount linear descent (where
+	// arm-2's shaker lowers onto arm-1's). Keeping it slower than the other moves lets the
+	// mating be deliberate without slowing the rest of the flow. Default = serve_vel.
+	DescentVelDegsPerSec  float64 `json:"descent_vel_degs_per_sec,omitempty"`
+	DescentAccDegsPerSec2 float64 `json:"descent_acc_degs_per_sec2,omitempty"`
 	// When true, the two_arm_shake flow uses the full arm-1-style staged pickup for arm-2:
 	// hover → open → approach → grab → close → attach → carry-hover (and reverse on return).
 	// Requires arm2-shake switcher to have hover/approach/grab/carry-hover poses. When true,
@@ -218,6 +223,20 @@ func (c *Config) strokeVelDegsPerSec() float64 {
 func (c *Config) strokeAccDegsPerSec2() float64 {
 	if c.TwoArmShake != nil && c.TwoArmShake.StrokeAccDegsPerSec2 > 0 {
 		return c.TwoArmShake.StrokeAccDegsPerSec2
+	}
+	return c.ServeAccDegsPerSec2
+}
+
+func (c *Config) descentVelDegsPerSec() float64 {
+	if c.TwoArmShake != nil && c.TwoArmShake.DescentVelDegsPerSec > 0 {
+		return c.TwoArmShake.DescentVelDegsPerSec
+	}
+	return c.ServeVelDegsPerSec
+}
+
+func (c *Config) descentAccDegsPerSec2() float64 {
+	if c.TwoArmShake != nil && c.TwoArmShake.DescentAccDegsPerSec2 > 0 {
+		return c.TwoArmShake.DescentAccDegsPerSec2
 	}
 	return c.ServeAccDegsPerSec2
 }
