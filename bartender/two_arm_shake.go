@@ -319,8 +319,9 @@ func (b *bartender) shakeStrokes(ctx context.Context, cycles int) error {
 		return err
 	}
 	amp := b.cfg.TwoArmShake.amplitudeMM()
-	arm1Up := shakeLift(arm1Down, amp)
-	arm2Up := shakeLift(arm2Down, amp)
+	xShift := b.cfg.TwoArmShake.StrokeXShiftMM
+	arm1Up := shakeStrokeTop(arm1Down, amp, xShift)
+	arm2Up := shakeStrokeTop(arm2Down, amp, xShift)
 
 	upGoal := referenceframe.FrameSystemPoses{
 		b.cfg.ArmName:  referenceframe.NewPoseInFrame(referenceframe.World, arm1Up),
@@ -436,6 +437,17 @@ func (b *bartender) shakeMatedAllowed() []AllowedCollision {
 
 func shakeLift(p spatialmath.Pose, deltaZ float64) spatialmath.Pose {
 	pt := p.Point()
+	pt.Z += deltaZ
+	return spatialmath.NewPose(pt, p.Orientation())
+}
+
+// shakeStrokeTop offsets p by +deltaZ world and -xShift world, keeping orientation fixed.
+// Used as the up-stroke goal so a non-zero xShift turns each stroke into a diagonal,
+// closer to how a real bartender's shake arcs — both arms shift together so their
+// relative pose (the mated link) stays satisfied.
+func shakeStrokeTop(p spatialmath.Pose, deltaZ, xShift float64) spatialmath.Pose {
+	pt := p.Point()
+	pt.X -= xShift
 	pt.Z += deltaZ
 	return spatialmath.NewPose(pt, p.Orientation())
 }

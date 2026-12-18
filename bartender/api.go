@@ -594,19 +594,27 @@ func (b *bartender) handleTwoArmShake(ctx context.Context, raw any) (map[string]
 	if err != nil {
 		return nil, err
 	}
-	ctx = ctxWithOrderID(ctx, "manual-"+time.Now().UTC().Format("20060102_150405"))
-	ctx, done, err := b.claim(ctx)
+	// Async: shake takes 60s+ end-to-end (slow descent dominates), so block-until-done
+	// exceeds the gRPC DoCommand timeout. Detach from the client's ctx so the shake
+	// outlives the response, keep the claim held until the goroutine finishes, and let
+	// the module's own cancel path (cancelFunc, stored by claim) stop it.
+	bgCtx := ctxWithOrderID(context.Background(), "manual-"+time.Now().UTC().Format("20060102_150405"))
+	bgCtx, done, err := b.claim(bgCtx)
 	if err != nil {
 		return nil, err
 	}
-	defer done()
-	start := time.Now()
-	if err := b.twoArmShake(ctx, cycles); err != nil {
-		return nil, err
-	}
+	go func() {
+		defer done()
+		start := time.Now()
+		if err := b.twoArmShake(bgCtx, cycles); err != nil {
+			b.logger.Errorf("two_arm_shake background: %v", err)
+			return
+		}
+		b.logger.Infof("two_arm_shake completed in %s", time.Since(start).Round(time.Millisecond))
+	}()
 	return map[string]any{
-		"cycles":      cycles,
-		"duration_ms": time.Since(start).Milliseconds(),
+		"status": "started",
+		"cycles": cycles,
 	}, nil
 }
 

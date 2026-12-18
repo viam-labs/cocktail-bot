@@ -178,6 +178,11 @@ type TwoArmShake struct {
 	// mating be deliberate without slowing the rest of the flow. Default = serve_vel.
 	DescentVelDegsPerSec  float64 `json:"descent_vel_degs_per_sec,omitempty"`
 	DescentAccDegsPerSec2 float64 `json:"descent_acc_degs_per_sec2,omitempty"`
+	// StrokeXShiftMM offsets the TOP of each stroke by this much along world -X. The bottom
+	// stays at the mated-and-planned position; the up-stroke becomes a diagonal translation
+	// (-X + +Z), which looks more like a real bartender's shaking than pure vertical. Both
+	// arms shift equally so the RelativePoseConstraint stays satisfied. Default 0.
+	StrokeXShiftMM float64 `json:"stroke_x_shift_mm,omitempty"`
 	// When true, the two_arm_shake flow uses the full arm-1-style staged pickup for arm-2:
 	// hover → open → approach → grab → close → attach → carry-hover (and reverse on return).
 	// Requires arm2-shake switcher to have hover/approach/grab/carry-hover poses. When true,
