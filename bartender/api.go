@@ -79,6 +79,12 @@ func (b *bartender) DoCommand(ctx context.Context, cmd map[string]any) (map[stri
 	if raw, ok := cmd["two_arm_shake"]; ok {
 		return b.handleTwoArmShake(ctx, raw)
 	}
+	if _, ok := cmd["attach_arm2_strainer"]; ok {
+		return b.handleAttachArm2Strainer(ctx)
+	}
+	if _, ok := cmd["detach_arm2_strainer"]; ok {
+		return b.handleDetachArm2Strainer()
+	}
 	if raw, ok := cmd["attach_strainer"]; ok {
 		return b.handleStrainer(ctx, "attach_strainer", raw, b.attachStrainer)
 	}
@@ -587,6 +593,26 @@ func parseStir(raw any) (string, int, error) {
 		return "", 0, fmt.Errorf("stir: 'dwell_ms' must be >= 0")
 	}
 	return station, dwellMs, nil
+}
+
+// handleAttachArm2Strainer virtually attaches the configured arm2 strainer geometry to arm-2's
+// gripper. Needed when use_pickup_sequence is on (no auto-attach at init) but the operator has
+// physically mounted the strainer and wants to run strainer-during-pour.
+func (b *bartender) handleAttachArm2Strainer(ctx context.Context) (map[string]any, error) {
+	if b.cfg.Arm2HeldStrainerGeometry == nil {
+		return nil, fmt.Errorf("attach_arm2_strainer: arm2_held_strainer_geometry is not configured")
+	}
+	if err := b.attachArm2HeldStrainer(ctx); err != nil {
+		return nil, fmt.Errorf("attach_arm2_strainer: %w", err)
+	}
+	return map[string]any{"attached": "strainer"}, nil
+}
+
+// handleDetachArm2Strainer is the symmetric detach. Also detaches a cap if one's attached, since
+// both use the same arm2 held-geometry slot.
+func (b *bartender) handleDetachArm2Strainer() (map[string]any, error) {
+	b.detachArm2HeldStrainer()
+	return map[string]any{"detached": "arm2_held"}, nil
 }
 
 func (b *bartender) handleTwoArmShake(ctx context.Context, raw any) (map[string]any, error) {
