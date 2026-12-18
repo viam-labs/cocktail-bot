@@ -173,6 +173,12 @@ type TwoArmShake struct {
 	// for the strainer pour). Bump cautiously — drift scales with speed.
 	StrokeVelDegsPerSec  float64 `json:"stroke_vel_degs_per_sec,omitempty"`
 	StrokeAccDegsPerSec2 float64 `json:"stroke_acc_degs_per_sec2,omitempty"`
+	// When true, the two_arm_shake flow uses the full arm-1-style staged pickup for arm-2:
+	// hover → open → approach → grab → close → attach → carry-hover (and reverse on return).
+	// Requires arm2-shake switcher to have hover/approach/grab/carry-hover poses. When true,
+	// module init does NOT auto-attach the cap geometry — pickup attaches it, return detaches.
+	// Default false keeps the simpler one-shot pickup (physical grab/open at a single pose).
+	UsePickupSequence bool `json:"use_pickup_sequence,omitempty"`
 }
 
 const (

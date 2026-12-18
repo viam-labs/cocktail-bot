@@ -141,6 +141,13 @@ func (b *bartender) detachArm2HeldStrainer() {
 	b.arm2HeldGeomFrame = nil
 }
 
+// detachArm2HeldCap is the symmetric counterpart to attachArm2HeldCap. Same storage as the
+// strainer path (arm-2 holds one thing at a time) — kept as its own name so callers read
+// cleanly in the pickup/return code.
+func (b *bartender) detachArm2HeldCap() {
+	b.arm2HeldGeomFrame = nil
+}
+
 // attachArm2HeldCap hangs the cap-shaker geometry off arm-2's gripper using the SAME frame
 // name as the strainer (arm2HeldObjectFrameName) — arm-2 holds one object at a time.
 // Call this (after detachArm2HeldStrainer) when arm-2 is physically holding the cap-shaker

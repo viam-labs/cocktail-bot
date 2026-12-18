@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/golang/geo/r3"
+	toggleswitch "go.viam.com/rdk/components/switch"
 	"go.viam.com/rdk/motionplan"
 	"go.viam.com/rdk/motionplan/armplanning"
 	"go.viam.com/rdk/motionplan/multiarm"
@@ -15,9 +16,12 @@ import (
 )
 
 const (
-	poseShakeMount    = "mount"
-	poseArm2ShakeHome = "home"
-	poseArm2ShakeGrab = "grab"
+	poseShakeMount           = "mount"
+	poseArm2ShakeHome        = "home"
+	poseArm2ShakeHover       = "hover"
+	poseArm2ShakeApproach    = "approach"
+	poseArm2ShakeGrab        = "grab"
+	poseArm2ShakeCarryHover  = "carry-hover"
 )
 
 // twoArmShake runs the full two-arm shake sequence end-to-end, assuming arm-1 already holds
@@ -65,21 +69,32 @@ func (b *bartender) twoArmShake(ctx context.Context, cyclesOverride int) error {
 
 // shakeArm2PickupCap is the "arm-2 picks up its cap-shaker" step. No-op if the arm2-shake
 // switcher has no "grab" pose — lets this live alongside existing dry-run flows that assume
-// arm-2 starts with the cap already in-hand. Virtual attach stays as-is (reconfigure-time).
+// arm-2 starts with the cap already in-hand.
+//
+// When use_pickup_sequence is true, mirrors grabShakerAtHomeUsing for arm-2: the hover,
+// approach and grab poses are planned together via planPoseSequence so hover's IK branch has
+// to leave the two linear descents reachable; gripper opens between hover and approach;
+// cap geometry attaches after close; then a level carry to carry-hover.
+//
+// When use_pickup_sequence is false (default), falls back to the simple one-shot: plan to
+// grab, close gripper. The virtual attach stays reconfigure-time in that mode.
 func (b *bartender) shakeArm2PickupCap(ctx context.Context) error {
 	sw, err := b.findSwitch(b.cfg.TwoArmShake.Arm2ShakeSwitchName)
 	if err != nil {
 		return err
 	}
-	pd, err := fetchOptionalPose(ctx, sw, poseArm2ShakeGrab)
+	grab, err := fetchOptionalPose(ctx, sw, poseArm2ShakeGrab)
 	if err != nil {
 		return err
 	}
-	if pd == nil {
+	if grab == nil {
 		return nil
 	}
 	if b.arm2Gripper == nil {
 		return errors.New("shakeArm2PickupCap: arm2_gripper_name not configured")
+	}
+	if b.cfg.TwoArmShake.UsePickupSequence {
+		return b.shakeArm2PickupCapStaged(ctx, sw)
 	}
 	if _, err := b.strainerArmToPose(ctx, sw, poseArm2ShakeGrab); err != nil {
 		return fmt.Errorf("arm-2 to %s: %w", poseArm2ShakeGrab, err)
@@ -90,28 +105,105 @@ func (b *bartender) shakeArm2PickupCap(ctx context.Context) error {
 	return nil
 }
 
+// shakeArm2PickupCapStaged is the full arm-1-style pickup for arm-2. Uses planPoseSequence so
+// all three staged poses (hover, approach, grab) share a reachable IK branch; opens the
+// gripper between hover and approach; attaches cap geometry after close; and uses a
+// level-carry seqMove for the final carry-hover move with the cap now in hand.
+func (b *bartender) shakeArm2PickupCapStaged(ctx context.Context, sw toggleswitch.Switch) error {
+	hover, err := b.poseSwitchMove(ctx, sw, poseArm2ShakeHover, nil, nil)
+	if err != nil {
+		return fmt.Errorf("fetch arm-2 %s: %w", poseArm2ShakeHover, err)
+	}
+	approach, err := b.linearSwitchMove(ctx, sw, poseArm2ShakeApproach, nil, nil)
+	if err != nil {
+		return fmt.Errorf("fetch arm-2 %s: %w", poseArm2ShakeApproach, err)
+	}
+	grab, err := b.linearSwitchMove(ctx, sw, poseArm2ShakeGrab, nil, nil)
+	if err != nil {
+		return fmt.Errorf("fetch arm-2 %s: %w", poseArm2ShakeGrab, err)
+	}
+	plans, err := b.planPoseSequence(ctx, "arm2-shake:pickup", []seqMove{hover, approach, grab})
+	if err != nil {
+		return err
+	}
+	if err := b.executePlanOnArm(ctx, plans[0], b.arm2, b.cfg.Arm2Name, hover.opts, hover.label); err != nil {
+		return fmt.Errorf("arm-2 hover: %w", err)
+	}
+	if err := b.arm2Gripper.Open(ctx, nil); err != nil {
+		return fmt.Errorf("open arm-2 gripper before grab: %w", err)
+	}
+	if err := b.executePlanOnArm(ctx, plans[1], b.arm2, b.cfg.Arm2Name, approach.opts, approach.label); err != nil {
+		return fmt.Errorf("arm-2 linear to approach: %w", err)
+	}
+	if err := b.executePlanOnArm(ctx, plans[2], b.arm2, b.cfg.Arm2Name, grab.opts, grab.label); err != nil {
+		return fmt.Errorf("arm-2 linear to grab: %w", err)
+	}
+	if _, err := b.arm2Gripper.Grab(ctx, nil); err != nil {
+		return fmt.Errorf("close arm-2 gripper on cap: %w", err)
+	}
+	if err := b.attachArm2HeldCap(ctx); err != nil {
+		return fmt.Errorf("attach arm-2 cap geometry: %w", err)
+	}
+	carry, err := b.linearSwitchMove(ctx, sw, poseArm2ShakeCarryHover, nil, nil)
+	if err != nil {
+		return fmt.Errorf("fetch arm-2 %s: %w", poseArm2ShakeCarryHover, err)
+	}
+	carryPlans, err := b.planPoseSequence(ctx, "arm2-shake:pickup:carry", []seqMove{carry})
+	if err != nil {
+		return err
+	}
+	if err := b.executePlanOnArm(ctx, carryPlans[0], b.arm2, b.cfg.Arm2Name, carry.opts, carry.label); err != nil {
+		return fmt.Errorf("arm-2 linear to carry-hover: %w", err)
+	}
+	return nil
+}
+
 // shakeArm2ReturnCap is the reverse of pickup: back to the grab pose, open the gripper.
-// Also no-op if the grab pose isn't configured.
+// Also no-op if the grab pose isn't configured. When use_pickup_sequence is true, mirrors
+// returnShakerHomeUsing for arm-2 (carry-hover → grab → open+detach → approach → hover).
 func (b *bartender) shakeArm2ReturnCap(ctx context.Context) error {
 	sw, err := b.findSwitch(b.cfg.TwoArmShake.Arm2ShakeSwitchName)
 	if err != nil {
 		return err
 	}
-	pd, err := fetchOptionalPose(ctx, sw, poseArm2ShakeGrab)
+	grab, err := fetchOptionalPose(ctx, sw, poseArm2ShakeGrab)
 	if err != nil {
 		return err
 	}
-	if pd == nil {
+	if grab == nil {
 		return nil
 	}
 	if b.arm2Gripper == nil {
 		return errors.New("shakeArm2ReturnCap: arm2_gripper_name not configured")
+	}
+	if b.cfg.TwoArmShake.UsePickupSequence {
+		return b.shakeArm2ReturnCapStaged(ctx, sw)
 	}
 	if _, err := b.strainerArmToPose(ctx, sw, poseArm2ShakeGrab); err != nil {
 		return fmt.Errorf("arm-2 to %s: %w", poseArm2ShakeGrab, err)
 	}
 	if err := b.arm2Gripper.Open(ctx, nil); err != nil {
 		return fmt.Errorf("arm-2 release cap-shaker: %w", err)
+	}
+	return nil
+}
+
+func (b *bartender) shakeArm2ReturnCapStaged(ctx context.Context, sw toggleswitch.Switch) error {
+	if _, err := b.strainerArmToPose(ctx, sw, poseArm2ShakeCarryHover); err != nil {
+		return fmt.Errorf("arm-2 to %s: %w", poseArm2ShakeCarryHover, err)
+	}
+	if _, err := b.strainerArmLinearToPose(ctx, sw, poseArm2ShakeGrab); err != nil {
+		return fmt.Errorf("arm-2 linear to %s: %w", poseArm2ShakeGrab, err)
+	}
+	if err := b.arm2Gripper.Open(ctx, nil); err != nil {
+		return fmt.Errorf("release arm-2 cap: %w", err)
+	}
+	b.detachArm2HeldCap()
+	if _, err := b.strainerArmLinearToPose(ctx, sw, poseArm2ShakeApproach); err != nil {
+		return fmt.Errorf("arm-2 linear to %s: %w", poseArm2ShakeApproach, err)
+	}
+	if _, err := b.strainerArmLinearToPose(ctx, sw, poseArm2ShakeHover); err != nil {
+		return fmt.Errorf("arm-2 linear to %s: %w", poseArm2ShakeHover, err)
 	}
 	return nil
 }

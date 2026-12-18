@@ -693,11 +693,17 @@ func (b *bartender) buildHeldRequest(fs *referenceframe.FrameSystem, fsInputs re
 }
 
 func (b *bartender) executePlan(ctx context.Context, plan motionplan.Plan, opts *arm.MoveOptions, label string) error {
-	positions, err := plan.Trajectory().GetFrameInputs(b.cfg.ArmName)
+	return b.executePlanOnArm(ctx, plan, b.arm, b.cfg.ArmName, opts, label)
+}
+
+// executePlanOnArm extracts the trajectory for armName and moves that arm through it. Lets the
+// pickup/return primitives drive arm-2 with the same planPoseSequence coordination arm-1 gets.
+func (b *bartender) executePlanOnArm(ctx context.Context, plan motionplan.Plan, a arm.Arm, armName string, opts *arm.MoveOptions, label string) error {
+	positions, err := plan.Trajectory().GetFrameInputs(armName)
 	if err != nil {
 		return fmt.Errorf("extract trajectory %s: %w", label, err)
 	}
-	if err := b.arm.MoveThroughJointPositions(ctx, positions, opts, nil); err != nil {
+	if err := a.MoveThroughJointPositions(ctx, positions, opts, nil); err != nil {
 		return fmt.Errorf("execute %s: %w", label, err)
 	}
 	return nil

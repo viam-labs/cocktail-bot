@@ -244,7 +244,7 @@ func newBartender(ctx context.Context, deps resource.Dependencies, conf resource
 	}
 
 	switch {
-	case cfg.TwoArmShake != nil && cfg.TwoArmShake.Arm2HeldCapGeometry != nil:
+	case cfg.TwoArmShake != nil && cfg.TwoArmShake.Arm2HeldCapGeometry != nil && !cfg.TwoArmShake.UsePickupSequence:
 		if err := b.attachArm2HeldCap(ctx); err != nil {
 			return nil, fmt.Errorf("attach arm2 held cap: %w", err)
 		}
