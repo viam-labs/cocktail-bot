@@ -230,6 +230,15 @@ func (b *bartender) inputsWithFridgeDoorAt(ctx context.Context, doorDegs float64
 			}
 		}
 	}
+	if b.arm2HeldGeomFrame != nil {
+		arm2Parent := fs.Frame(b.cfg.Arm2GripperName)
+		if arm2Parent == nil {
+			return nil, nil, fmt.Errorf("attach %q: no %q frame in frame system", b.arm2HeldGeomFrame.Name(), b.cfg.Arm2GripperName)
+		}
+		if err := fs.AddFrame(b.arm2HeldGeomFrame, arm2Parent); err != nil {
+			return nil, nil, fmt.Errorf("attach %q to %q: %w", b.arm2HeldGeomFrame.Name(), arm2Parent.Name(), err)
+		}
+	}
 	if b.parkedGeomFrame != nil {
 		if err := fs.AddFrame(b.parkedGeomFrame, fs.World()); err != nil {
 			return nil, nil, fmt.Errorf("attach parked geometry frame to world: %w", err)
@@ -275,6 +284,7 @@ func (b *bartender) planMotion(ctx context.Context, req *armplanning.PlanRequest
 		}
 	}
 	b.logger.Infof("plan %s: held attached=%v, frames=%v", label, hasHeld, req.FrameSystem.FrameNames())
+	b.freezeUnmovedArms(req)
 	start := time.Now()
 	plan, _, err := armplanning.PlanMotion(ctx, b.logger, req)
 	duration := time.Since(start).Round(time.Millisecond)
@@ -284,6 +294,80 @@ func (b *bartender) planMotion(ctx context.Context, req *armplanning.PlanRequest
 	}
 	b.logger.Infof("planned %s in %s", label, duration)
 	return plan, nil
+}
+
+// freezeUnmovedArms pins each arm the request doesn't move at its start inputs. Left unfrozen,
+// the planner nudges the other arm out of the way in plans we never execute on it, and
+// backtracking spends its retries varying it.
+func (b *bartender) freezeUnmovedArms(req *armplanning.PlanRequest) {
+	if b.arm2 == nil || b.cfg.Arm2Name == "" {
+		return
+	}
+	var freeze []string
+	for _, name := range []string{b.cfg.ArmName, b.cfg.Arm2Name} {
+		if req.FrameSystem.Frame(name) != nil && !goalsMoveArm(req, name) {
+			freeze = append(freeze, name)
+		}
+	}
+	if len(freeze) == 0 {
+		return
+	}
+	out := cloneConstraints(req.Constraints)
+	for _, name := range freeze {
+		if !slices.ContainsFunc(out.FrozenFrameConstraint, func(c motionplan.FrozenFrameConstraint) bool { return c.Frame == name }) {
+			out.AddFrozenFrameConstraint(motionplan.FrozenFrameConstraint{Frame: name})
+		}
+	}
+	req.Constraints = out
+}
+
+// cloneConstraints copies c so a request can add to its constraints without changing ones other
+// requests share. TestCloneConstraintsCopiesEveryField fails if rdk adds a field this misses.
+func cloneConstraints(c *motionplan.Constraints) *motionplan.Constraints {
+	if c == nil {
+		return motionplan.NewEmptyConstraints()
+	}
+	out := motionplan.NewConstraints(
+		slices.Clone(c.LinearConstraint),
+		slices.Clone(c.PseudolinearConstraint),
+		slices.Clone(c.OrientationConstraint),
+		slices.Clone(c.CollisionSpecification),
+	)
+	out.FrozenFrameConstraint = slices.Clone(c.FrozenFrameConstraint)
+	out.RelativePoseConstraint = slices.Clone(c.RelativePoseConstraint)
+	return out
+}
+
+// goalsMoveArm reports whether any goal poses a frame carried by arm, or sets arm's joints away
+// from the start. jointGoalInputs copies every frame's start inputs into its goal, so naming an
+// arm at its start inputs doesn't count. When unsure it says yes, since freezing an arm that a
+// goal needs makes the plan fail.
+func goalsMoveArm(req *armplanning.PlanRequest, arm string) bool {
+	var start referenceframe.FrameSystemInputs
+	if req.StartState != nil {
+		start = req.StartState.Configuration()
+	}
+	for _, goal := range req.Goals {
+		for name := range goal.Poses() {
+			f := req.FrameSystem.Frame(name)
+			if f == nil {
+				return true
+			}
+			chain, err := req.FrameSystem.TracebackFrame(f)
+			if err != nil || slices.ContainsFunc(chain, func(c referenceframe.Frame) bool { return c.Name() == arm }) {
+				return true
+			}
+		}
+		want, ok := goal.Configuration()[arm]
+		if !ok {
+			continue
+		}
+		have, ok := start[arm]
+		if !ok || len(have) != len(want) || referenceframe.InputsLinfDistance(have, want) > 1e-9 {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *bartender) savePlan(ctx context.Context, req *armplanning.PlanRequest, plan motionplan.Plan, label string) {
@@ -514,6 +598,7 @@ func (b *bartender) planPoseSequence(ctx context.Context, seqLabel string, moves
 		if berr != nil {
 			return nil, fmt.Errorf("build %s: %w", mv.label, berr)
 		}
+		b.freezeUnmovedArms(req)
 		reqs[i] = req
 	}
 	start := time.Now()
@@ -608,11 +693,17 @@ func (b *bartender) buildHeldRequest(fs *referenceframe.FrameSystem, fsInputs re
 }
 
 func (b *bartender) executePlan(ctx context.Context, plan motionplan.Plan, opts *arm.MoveOptions, label string) error {
-	positions, err := plan.Trajectory().GetFrameInputs(b.cfg.ArmName)
+	return b.executePlanOnArm(ctx, plan, b.arm, b.cfg.ArmName, opts, label)
+}
+
+// executePlanOnArm extracts the trajectory for armName and moves that arm through it. Lets the
+// pickup/return primitives drive arm-2 with the same planPoseSequence coordination arm-1 gets.
+func (b *bartender) executePlanOnArm(ctx context.Context, plan motionplan.Plan, a arm.Arm, armName string, opts *arm.MoveOptions, label string) error {
+	positions, err := plan.Trajectory().GetFrameInputs(armName)
 	if err != nil {
 		return fmt.Errorf("extract trajectory %s: %w", label, err)
 	}
-	if err := b.arm.MoveThroughJointPositions(ctx, positions, opts, nil); err != nil {
+	if err := a.MoveThroughJointPositions(ctx, positions, opts, nil); err != nil {
 		return fmt.Errorf("execute %s: %w", label, err)
 	}
 	return nil
@@ -769,15 +860,12 @@ func (b *bartender) withAllowedCollisions(constraints *motionplan.Constraints, a
 	if len(filtered) == 0 {
 		return constraints
 	}
-	out := &motionplan.Constraints{}
-	if constraints != nil {
-		*out = *constraints
-	}
 	allows := make([]motionplan.CollisionSpecificationAllowedFrameCollisions, len(filtered))
 	for i, a := range filtered {
 		allows[i] = motionplan.CollisionSpecificationAllowedFrameCollisions{Frame1: a.Frame1, Frame2: a.Frame2}
 	}
-	out.CollisionSpecification = append(slices.Clip(out.CollisionSpecification), motionplan.CollisionSpecification{Allows: allows})
+	out := cloneConstraints(constraints)
+	out.AddCollisionSpecification(motionplan.CollisionSpecification{Allows: allows})
 	return out
 }
 
@@ -806,15 +894,15 @@ func (b *bartender) heldVsObstacleAllowed(obstacle string) []AllowedCollision {
 }
 
 // armLinkFrames enumerates every arm sub-frame that counts as the arm itself
-// for collision-allowance purposes. link_base and link1 are deep inside the
+// for collision-allowance purposes. link_base and link_1 are deep inside the
 // base and unlikely to collide with anything, but we list them for completeness
 // so a single named-obstacle allow covers the whole arm.
-var armLinkSuffixes = []string{"link_base", "link1", "link2", "link3", "link4", "link5", "link6"}
+var armLinkSuffixes = []string{"link_base", "link_1", "link_2", "link_3", "link_4", "link_5", "link_6"}
 
 // gripperAllowedVsObstacle returns the frame pairs whose collision with the
 // named obstacle the planner should skip when the gripper is near it with
 // something in the claws. Covers the gripper (claws, case-gripper), the full
-// arm (link_base through link6), and the held object so brush-pasts anywhere
+// arm (link_base through link_6), and the held object so brush-pasts anywhere
 // along the arm or gripper housing don't fail planning.
 func (b *bartender) gripperAllowedVsObstacle(obstacle string) []AllowedCollision {
 	out := make([]AllowedCollision, 0, 3+len(armLinkSuffixes)+2)
@@ -898,7 +986,7 @@ func clampedAllowed(cfg *Config, held string) []AllowedCollision {
 		{Frame1: "claws-middle", Frame2: held},
 		{Frame1: cfg.GripperName + ":claws", Frame2: held},
 		{Frame1: cfg.GripperName + ":case-gripper", Frame2: held},
-		{Frame1: cfg.ArmName + ":link6", Frame2: held},
+		{Frame1: cfg.ArmName + ":link_6", Frame2: held},
 	}
 }
 

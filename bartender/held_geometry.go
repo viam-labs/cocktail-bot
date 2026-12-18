@@ -12,8 +12,11 @@ import (
 
 type HeldObjectGeometry struct {
 	Type      string  `json:"type"`
-	RadiusMM  float64 `json:"radius_mm"`
-	LengthMM  float64 `json:"length_mm"`
+	RadiusMM  float64 `json:"radius_mm,omitempty"`
+	LengthMM  float64 `json:"length_mm,omitempty"`
+	XMM       float64 `json:"x_mm,omitempty"`
+	YMM       float64 `json:"y_mm,omitempty"`
+	ZMM       float64 `json:"z_mm,omitempty"`
 	ZOffsetMM float64 `json:"z_offset_mm"`
 }
 
@@ -21,16 +24,27 @@ func (g *HeldObjectGeometry) Validate(path string) error {
 	if g == nil {
 		return nil
 	}
-	if g.Type != "cylinder" {
-		return fmt.Errorf("%s.type must be \"cylinder\" (only cylinder supported now), got %q", path, g.Type)
-	}
-	if g.RadiusMM <= 0 || g.LengthMM <= 0 {
-		return fmt.Errorf("%s.radius_mm and length_mm must be > 0", path)
+	switch g.Type {
+	case "cylinder":
+		if g.RadiusMM <= 0 || g.LengthMM <= 0 {
+			return fmt.Errorf("%s.radius_mm and length_mm must be > 0 for a cylinder", path)
+		}
+	case "box":
+		if g.XMM <= 0 || g.YMM <= 0 || g.ZMM <= 0 {
+			return fmt.Errorf("%s.x_mm, y_mm and z_mm must be > 0 for a box", path)
+		}
+	default:
+		return fmt.Errorf("%s.type must be \"cylinder\" or \"box\", got %q", path, g.Type)
 	}
 	return nil
 }
 
+func (g *HeldObjectGeometry) isBox() bool {
+	return g != nil && g.Type == "box"
+}
+
 const heldObjectFrameName = "held-object"
+const arm2HeldObjectFrameName = "arm2-held-object"
 const parkedObjectFrameName = "parked-object"
 
 const gripPointFrameName = "grip-point"
@@ -89,6 +103,80 @@ func (b *bartender) attachHeld(ctx context.Context, g *HeldObjectGeometry) error
 func (b *bartender) detachHeld() {
 	b.heldGeomFrame = nil
 	b.heldStrainerFrame = nil
+}
+
+// attachArm2HeldStrainer hangs the configured strainer geometry off arm-2's
+// gripper as a static shape so the planner sees it on every move. Supports a
+// cylinder (capsule) or a box; the strainer in use is a flat paddle, which
+// needs a box since a capsule big enough to cover the paddle corners also
+// blocks a lot of arm-1 clearance.
+func (b *bartender) attachArm2HeldStrainer(ctx context.Context) error {
+	g := b.cfg.Arm2HeldStrainerGeometry
+	if g == nil {
+		return nil
+	}
+	if b.arm2HeldGeomFrame != nil {
+		return errors.New("attachArm2HeldStrainer: already attached; detach first")
+	}
+	localPose := spatialmath.NewPose(r3.Vector{X: 0, Y: 0, Z: -g.ZOffsetMM}, &spatialmath.OrientationVectorDegrees{OZ: 1})
+	var geom spatialmath.Geometry
+	var err error
+	if g.isBox() {
+		geom, err = spatialmath.NewBox(localPose, r3.Vector{X: g.XMM, Y: g.YMM, Z: g.ZMM}, arm2HeldObjectFrameName)
+	} else {
+		geom, err = spatialmath.NewCapsule(localPose, g.RadiusMM, g.LengthMM, arm2HeldObjectFrameName)
+	}
+	if err != nil {
+		return fmt.Errorf("build arm2-held geometry: %w", err)
+	}
+	frame, err := referenceframe.NewStaticFrameWithGeometry(arm2HeldObjectFrameName, spatialmath.NewZeroPose(), geom)
+	if err != nil {
+		return err
+	}
+	b.arm2HeldGeomFrame = frame
+	return nil
+}
+
+func (b *bartender) detachArm2HeldStrainer() {
+	b.arm2HeldGeomFrame = nil
+}
+
+// detachArm2HeldCap is the symmetric counterpart to attachArm2HeldCap. Same storage as the
+// strainer path (arm-2 holds one thing at a time) — kept as its own name so callers read
+// cleanly in the pickup/return code.
+func (b *bartender) detachArm2HeldCap() {
+	b.arm2HeldGeomFrame = nil
+}
+
+// attachArm2HeldCap hangs the cap-shaker geometry off arm-2's gripper using the SAME frame
+// name as the strainer (arm2HeldObjectFrameName) — arm-2 holds one object at a time.
+// Call this (after detachArm2HeldStrainer) when arm-2 is physically holding the cap-shaker
+// for the two-arm shake flow. No-op if two_arm_shake config block is unset.
+func (b *bartender) attachArm2HeldCap(ctx context.Context) error {
+	if b.cfg.TwoArmShake == nil || b.cfg.TwoArmShake.Arm2HeldCapGeometry == nil {
+		return nil
+	}
+	g := b.cfg.TwoArmShake.Arm2HeldCapGeometry
+	if b.arm2HeldGeomFrame != nil {
+		return errors.New("attachArm2HeldCap: arm-2 already has a held geometry; detach first")
+	}
+	localPose := spatialmath.NewPose(r3.Vector{X: 0, Y: 0, Z: -g.ZOffsetMM}, &spatialmath.OrientationVectorDegrees{OZ: 1})
+	var geom spatialmath.Geometry
+	var err error
+	if g.isBox() {
+		geom, err = spatialmath.NewBox(localPose, r3.Vector{X: g.XMM, Y: g.YMM, Z: g.ZMM}, arm2HeldObjectFrameName)
+	} else {
+		geom, err = spatialmath.NewCapsule(localPose, g.RadiusMM, g.LengthMM, arm2HeldObjectFrameName)
+	}
+	if err != nil {
+		return fmt.Errorf("build arm2-held cap geometry: %w", err)
+	}
+	frame, err := referenceframe.NewStaticFrameWithGeometry(arm2HeldObjectFrameName, spatialmath.NewZeroPose(), geom)
+	if err != nil {
+		return err
+	}
+	b.arm2HeldGeomFrame = frame
+	return nil
 }
 
 // attachParked models the parked bottle as standing upright on the table at

@@ -62,14 +62,8 @@ func (b *bartender) makeCocktail(ctx context.Context, plan drinkPlan) error {
 	// pour goes straight into the serving glass. Otherwise all pours fill the
 	// shaker and the shaker gets served at the end.
 	shaker := usesShaker(steps)
-	mixed := false
 	strained := false
 	for _, s := range steps {
-		// A stir leaves the shaker at shaker-home with the gripper empty, so
-		// only a shake counts as ending with the shaker held.
-		if s.Kind == "mix" && s.MixMode != "stir" {
-			mixed = true
-		}
 		if s.Kind == "strain" {
 			strained = true
 		}
@@ -122,6 +116,13 @@ func (b *bartender) makeCocktail(ctx context.Context, plan drinkPlan) error {
 				return fmt.Errorf("step %d mix mode %q is not yet supported", i+1, mode)
 			}
 		case "strain":
+			// When the two-arm strainer-during-pour feature is configured, arm-2 holds the
+			// strainer over the shaker during the serve tilt — no need to fit the hand
+			// strainer first. The serveFromShaker call below detects this via
+			// pourStrainerEnabled() and runs the synced flow automatically.
+			if b.cfg.pourStrainerEnabled() {
+				break
+			}
 			b.setPhase("Fitting the strainer")
 			if err := b.strain(ctx, d); err != nil {
 				return fmt.Errorf("step %d strain: %w", i+1, err)
@@ -133,13 +134,10 @@ func (b *bartender) makeCocktail(ctx context.Context, plan drinkPlan) error {
 
 	// Every drink made in the shaker gets served, including stirred ones.
 	if shaker {
-		// strain leaves the shaker held with the strainer on and mix ends
-		// still holding the shaker above the mixer, so in both cases
-		// pourFromShaker gets a shaker already in the gripper. Only when
-		// neither ran (ice-only or stirred drinks) is the shaker still sitting
-		// at shaker-home with contents, and only then do we go pick it up
-		// before serving.
-		if !mixed && !strained {
+		// mix leaves the shaker held; strain used to pick it up for stirred+strained
+		// recipes, but the two-arm strainer path skips strain, so the only reliable
+		// invariant is "pick up if arm-1 isn't already holding it."
+		if b.heldGeomFrame == nil {
 			shakerSw, err := b.findSwitch(d.ShakerSource)
 			if err != nil {
 				return fmt.Errorf("shaker source switch %q: %w", d.ShakerSource, err)
@@ -158,7 +156,7 @@ func (b *bartender) makeCocktail(ctx context.Context, plan drinkPlan) error {
 		if err := b.serveFromShaker(ctx, serveSw, d.ServeMs, glassAllow...); err != nil {
 			return fmt.Errorf("serve: %w", err)
 		}
-		if strained {
+		if strained && !b.cfg.pourStrainerEnabled() {
 			if err := b.unstrain(ctx, d); err != nil {
 				return err
 			}

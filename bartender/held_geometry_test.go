@@ -24,7 +24,9 @@ func TestHeldObjectGeometryValidate(t *testing.T) {
 	}{
 		{"nil ok", nil, false, ""},
 		{"ok cylinder", &HeldObjectGeometry{Type: "cylinder", RadiusMM: 35, LengthMM: 300}, false, ""},
-		{"wrong type", &HeldObjectGeometry{Type: "box", RadiusMM: 35, LengthMM: 300}, true, "cylinder"},
+		{"ok box", &HeldObjectGeometry{Type: "box", XMM: 30, YMM: 100, ZMM: 150}, false, ""},
+		{"box missing dim", &HeldObjectGeometry{Type: "box", XMM: 30, YMM: 100}, true, "x_mm, y_mm and z_mm"},
+		{"unknown type", &HeldObjectGeometry{Type: "sphere", RadiusMM: 35}, true, "\"cylinder\" or \"box\""},
 		{"zero radius", &HeldObjectGeometry{Type: "cylinder", RadiusMM: 0, LengthMM: 300}, true, "> 0"},
 		{"negative length", &HeldObjectGeometry{Type: "cylinder", RadiusMM: 35, LengthMM: -1}, true, "> 0"},
 	}

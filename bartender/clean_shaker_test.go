@@ -70,7 +70,7 @@ func TestConfigValidateShakerCleaning(t *testing.T) {
 		{"negative dwell", &ShakerCleaning{Enabled: true, Station: "shaker-cleaner", DwellMs: -1}, "dwell_ms must be >= 0"},
 		{"negative drain", &ShakerCleaning{Enabled: true, Station: "shaker-cleaner", DrainMs: -1}, "drain_ms must be >= 0"},
 		{"negative power-on delay", &ShakerCleaning{Enabled: true, Station: "shaker-cleaner", PowerOnDelayMs: -1}, "power_on_delay_ms must be >= 0"},
-		{"bad held geometry while disabled", &ShakerCleaning{HeldShakerGeometry: &HeldObjectGeometry{Type: "box"}}, "shaker_cleaning.held_shaker_geometry.type"},
+		{"box held geometry rejected", &ShakerCleaning{HeldShakerGeometry: &HeldObjectGeometry{Type: "box", XMM: 30, YMM: 100, ZMM: 150}}, "box geometry is only supported for arm2_held_strainer_geometry"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

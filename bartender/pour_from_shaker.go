@@ -8,6 +8,7 @@ import (
 	"time"
 
 	toggleswitch "go.viam.com/rdk/components/switch"
+	"go.viam.com/rdk/motionplan"
 )
 
 const (
@@ -67,7 +68,9 @@ func (b *bartender) pourFromShakerAt(ctx context.Context, sw toggleswitch.Switch
 }
 
 // serveFromShakerAt tilts from approach to tilt at the serve speed. A non-nil preTilt is reached first at its
-// own pose speed, so only the part of the tilt that pours runs slow.
+// own pose speed, so only the part of the tilt that pours runs slow. When the pour-strainer feature is on
+// (arm-2 + pour_strainer_switch_name + shaker_strainer_offset all set), arm-2 caps the shaker with the
+// strainer during the tilt — see syncedPourTilt.
 func (b *bartender) serveFromShakerAt(ctx context.Context, sw toggleswitch.Switch, pourMs int, approach, preTilt, tilt *poseData, glassAllow ...AllowedCollision) error {
 	if b.heldGeomFrame == nil {
 		return errors.New("pour_from_shaker: shaker must already be in the gripper (pick it up first in a chain)")
@@ -78,6 +81,9 @@ func (b *bartender) serveFromShakerAt(ctx context.Context, sw toggleswitch.Switc
 		return fmt.Errorf("carry to serve-approach: %w", err)
 	}
 	overGlass := b.withAllowedCollisions(nil, glassAllow)
+	if b.cfg.pourStrainerEnabled() {
+		return b.servePourWithStrainer(ctx, approach, preTilt, tilt, pourMs, overGlass, station)
+	}
 	if preTilt != nil {
 		if _, err := b.moveToResolvedPose(ctx, preTilt, station+":"+poseServePreTilt, overGlass, nil); err != nil {
 			return fmt.Errorf("pre-tilt shaker over glass: %w", err)
@@ -94,4 +100,21 @@ func (b *bartender) serveFromShakerAt(ctx context.Context, sw toggleswitch.Switc
 		return fmt.Errorf("untilt shaker over glass: %w", err)
 	}
 	return nil
+}
+
+// servePourWithStrainer is the arm-2-strainer branch of serveFromShakerAt. Arm-1 is already at
+// serve-approach holding the shaker; this caps with the strainer (arm-2), runs the synced tilt +
+// dwell + untilt, and lifts arm-2 back home.
+func (b *bartender) servePourWithStrainer(ctx context.Context, approach, preTilt, tilt *poseData, pourMs int, overGlass *motionplan.Constraints, station string) error {
+	sw, err := b.pourStrainerSwitch()
+	if err != nil {
+		return err
+	}
+	if err := b.strainerArmCapShaker(ctx, approach); err != nil {
+		return err
+	}
+	if err := b.syncedPourTilt(ctx, approach, preTilt, tilt, pourMs, overGlass, station); err != nil {
+		return err
+	}
+	return b.strainerArmReleaseAndHome(ctx, sw, approach)
 }
