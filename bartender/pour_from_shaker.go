@@ -110,11 +110,11 @@ func (b *bartender) servePourWithStrainer(ctx context.Context, approach, preTilt
 	if err != nil {
 		return err
 	}
-	if err := b.strainerArmCapShaker(ctx, sw); err != nil {
+	if err := b.strainerArmCapShaker(ctx, approach); err != nil {
 		return err
 	}
 	if err := b.syncedPourTilt(ctx, approach, preTilt, tilt, pourMs, overGlass, station); err != nil {
 		return err
 	}
-	return b.strainerArmReleaseAndHome(ctx, sw)
+	return b.strainerArmReleaseAndHome(ctx, sw, approach)
 }

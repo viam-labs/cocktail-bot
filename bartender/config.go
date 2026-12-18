@@ -108,11 +108,17 @@ type StrainerOffset struct {
 	PositionToleranceMM float64 `json:"position_tolerance_mm,omitempty"`
 	// OrientationToleranceDegs is the orientation slack for the same constraint.
 	OrientationToleranceDegs float64 `json:"orientation_tolerance_degs,omitempty"`
+	// OverShakerLiftMM is the vertical gap (world +Z) between the strainer seated on the shaker
+	// and the strainer hovering just above it. Arm-2 descends OverShakerLiftMM at the end of
+	// strainerArmCapShaker and lifts the same amount at the start of strainerArmReleaseAndHome.
+	// Default is 75mm (~3 inches).
+	OverShakerLiftMM float64 `json:"over_shaker_lift_mm,omitempty"`
 }
 
 const (
 	defaultStrainerPositionToleranceMM      = 3.0
 	defaultStrainerOrientationToleranceDegs = 2.0
+	defaultStrainerOverShakerLiftMM         = 75.0
 )
 
 func (s *StrainerOffset) positionToleranceMM() float64 {
@@ -127,6 +133,13 @@ func (s *StrainerOffset) orientationToleranceDegs() float64 {
 		return s.OrientationToleranceDegs
 	}
 	return defaultStrainerOrientationToleranceDegs
+}
+
+func (s *StrainerOffset) overShakerLiftMM() float64 {
+	if s.OverShakerLiftMM > 0 {
+		return s.OverShakerLiftMM
+	}
+	return defaultStrainerOverShakerLiftMM
 }
 
 // ShakerCleaning is the v1 feature flag for rinsing the shaker on the cleaner
