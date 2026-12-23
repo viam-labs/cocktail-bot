@@ -325,6 +325,7 @@ func cloneConstraints(c *motionplan.Constraints) *motionplan.Constraints {
 		slices.Clone(c.CollisionSpecification),
 	)
 	out.FrozenFrameConstraint = slices.Clone(c.FrozenFrameConstraint)
+	out.RelativePoseConstraint = slices.Clone(c.RelativePoseConstraint)
 	return out
 }
 

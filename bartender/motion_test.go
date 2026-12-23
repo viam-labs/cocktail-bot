@@ -251,6 +251,7 @@ func TestCloneConstraintsCopiesEveryField(t *testing.T) {
 		OrientationConstraint:  []motionplan.OrientationConstraint{{OrientationToleranceDegs: 3}},
 		CollisionSpecification: []motionplan.CollisionSpecification{{Allows: []motionplan.CollisionSpecificationAllowedFrameCollisions{{Frame1: "a", Frame2: "b"}}}},
 		FrozenFrameConstraint:  []motionplan.FrozenFrameConstraint{{Frame: "c"}},
+		RelativePoseConstraint: []motionplan.RelativePoseConstraint{{FrameA: "e", FrameB: "f"}},
 	}
 	v := reflect.ValueOf(*orig)
 	for i := range v.NumField() {
