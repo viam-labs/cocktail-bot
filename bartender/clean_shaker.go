@@ -55,17 +55,19 @@ func (b *bartender) cleanHeldShaker(ctx context.Context, sw toggleswitch.Switch,
 	station := sw.Name().ShortName()
 	cleanerAllow := b.cleanerAllowed()
 
-	// cleaner-mid-hover forces the ~180° wrist flip to go the positive direction
-	// so the shaker opening doesn't pass over the table.
+	// The flip turns the shaker in place through cleaner-mid-hover, which sets the side its mouth passes
+	// over. Each turn is a linear move, so it can only go the direct way: if a joint limit blocks that, it
+	// fails to plan rather than rolling the long way round, mouth over the table, and the sequence
+	// backtracks to arrive at cleaner-hover in a configuration the whole flip fits in.
 	toHover, err := b.carryHeldLevelSwitchMove(ctx, sw, poseCleanerHover, cleanerAllow, nil)
 	if err != nil {
 		return fmt.Errorf("fetch cleaner-hover: %w", err)
 	}
-	toMidDown, err := b.poseSwitchMove(ctx, sw, poseCleanerMidHover, cleanerAllow, nil)
+	toMidDown, err := b.linearSwitchMove(ctx, sw, poseCleanerMidHover, cleanerAllow, nil)
 	if err != nil {
 		return fmt.Errorf("fetch cleaner-mid-hover (down): %w", err)
 	}
-	toFlip, err := b.poseSwitchMove(ctx, sw, poseCleanerFlipHover, cleanerAllow, nil)
+	toFlip, err := b.linearSwitchMove(ctx, sw, poseCleanerFlipHover, cleanerAllow, nil)
 	if err != nil {
 		return fmt.Errorf("fetch cleaner-flip-hover: %w", err)
 	}
@@ -109,11 +111,11 @@ func (b *bartender) cleanHeldShaker(ctx context.Context, sw toggleswitch.Switch,
 	if err != nil {
 		return fmt.Errorf("fetch cleaner-flip-hover (up): %w", err)
 	}
-	toMidUp, err := b.poseSwitchMove(ctx, sw, poseCleanerMidHover, cleanerAllow, nil)
+	toMidUp, err := b.linearSwitchMove(ctx, sw, poseCleanerMidHover, cleanerAllow, nil)
 	if err != nil {
 		return fmt.Errorf("fetch cleaner-mid-hover (up): %w", err)
 	}
-	toHoverBack, err := b.poseSwitchMove(ctx, sw, poseCleanerHover, cleanerAllow, nil)
+	toHoverBack, err := b.linearSwitchMove(ctx, sw, poseCleanerHover, cleanerAllow, nil)
 	if err != nil {
 		return fmt.Errorf("fetch cleaner-hover (upright): %w", err)
 	}
